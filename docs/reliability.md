@@ -26,6 +26,12 @@ The polling framework acknowledges Telegram updates according to its long-pollin
 
 Private input, output, and temporary encode files are removed after successful delivery, final failure, or cancellation. An upload interrupted after Telegram may have accepted it is reported as uncertain; its local files are still cleaned rather than retained for blind retry. Telegram copies already sent or received are outside TyCompress's deletion control.
 
+## Live job progress and flood control
+
+Once an encode starts, TyCompress creates one Telegram status message and edits it as the job moves through encoding, output verification, upload-slot wait, upload, and delivery. During encoding, the message refreshes elapsed time every 15 seconds; phase changes are shown immediately. This is an elapsed-time and phase indicator, not a percentage or completion-time estimate. If the progress message cannot be created or edited, the job continues and logs the notification failure.
+
+For progress-message requests and media delivery, an explicit Telegram `retry_after` response is honored for at most two retries, and no individual wait exceeds 30 seconds. Other request errors are not automatically retried. In particular, network timeouts and ambiguous upload outcomes remain uncertain rather than being resent blindly. Other Bot API methods do not yet use a general retry layer.
+
 ## Shutdown and backups
 
 SIGINT/SIGTERM stops new polling, signals active work to cancel, and allows up to ten seconds for the queue dispatcher and workers to finish. Remaining tasks are terminated after that grace period; FFmpeg children are configured to be killed when their owning task is dropped. A cancellation during Telegram upload can still leave delivery uncertain.
@@ -34,4 +40,4 @@ SQLite uses WAL mode and a five-second busy timeout. For a consistent backup, st
 
 ## Known operational gaps
 
-This build does not yet provide a mock Bot API integration suite, Telegram 429 retry scheduling, status-message progress edits, update-ID deduplication beyond submission/callback idempotency, host disk reservations or quotas, or a persistent user-facing retry action for failed uploads. Configure filesystem capacity and container CPU/memory limits at the host, monitor disk use, and do not expose the bot as a high-volume public service without further hardening.
+This build does not yet provide a mock Bot API integration suite, a general retry layer for every Telegram method, update-ID deduplication beyond submission/callback idempotency, host disk reservations or quotas, or a persistent user-facing retry action for failed uploads. Configure filesystem capacity and container CPU/memory limits at the host, monitor disk use, and do not expose the bot as a high-volume public service without further hardening.

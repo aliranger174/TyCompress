@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use teloxide::{
     net::Download,
     prelude::*,
-    types::{FileId, InputFile},
+    types::{FileId, InputFile, MessageId},
 };
 use tokio::{
     fs::{self, OpenOptions},
@@ -28,7 +28,10 @@ use crate::{
     error::AppError,
     media::{self, Probe},
     storage::{Draft, Store},
+    telegram::retry_after,
 };
+
+const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -513,6 +516,99 @@ pub async fn process_confirmed(
     state.finish(&draft.id);
 }
 
+struct JobProgress {
+    phase: watch::Sender<String>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl JobProgress {
+    async fn start(bot: &Bot, chat_id: ChatId) -> Option<Self> {
+        let initial_phase = "Compression is starting.".to_owned();
+        let initial_text = progress_text(&initial_phase, Duration::ZERO);
+        let message = match retry_after(|| async {
+            bot.send_message(chat_id, initial_text.clone()).await
+        })
+        .await
+        {
+            Ok(message) => message,
+            Err(error) => {
+                warn!(%error, "could not create Telegram progress message; continuing without live updates");
+                return None;
+            }
+        };
+        let started = Instant::now();
+        let (phase, updates) = watch::channel(initial_phase);
+        let task_bot = bot.clone();
+        let task = tokio::spawn(async move {
+            run_progress_updates(task_bot, chat_id, message.id, updates, started).await;
+        });
+        Some(Self { phase, _task: task })
+    }
+
+    fn set_phase(&self, phase: &str) {
+        self.phase.send_replace(phase.to_owned());
+    }
+}
+
+fn progress_text(phase: &str, elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{phase}\nElapsed: {:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+async fn run_progress_updates(
+    bot: Bot,
+    chat_id: ChatId,
+    message_id: MessageId,
+    mut updates: watch::Receiver<String>,
+    started: Instant,
+) {
+    let mut phase = updates.borrow().clone();
+    let mut last_text = progress_text(&phase, Duration::ZERO);
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + PROGRESS_UPDATE_INTERVAL,
+        PROGRESS_UPDATE_INTERVAL,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            changed = updates.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                phase = updates.borrow().clone();
+            }
+            _ = interval.tick() => {}
+        }
+        let text = progress_text(&phase, started.elapsed());
+        if text == last_text {
+            continue;
+        }
+        match retry_after(|| async {
+            bot.edit_message_text(chat_id, message_id, text.clone())
+                .await
+        })
+        .await
+        {
+            Ok(_) => last_text = text,
+            Err(error) => {
+                warn!(%error, "could not update Telegram progress message");
+                return;
+            }
+        }
+    }
+    let final_text = progress_text(&phase, started.elapsed());
+    if final_text != last_text
+        && let Err(error) = retry_after(|| async {
+            bot.edit_message_text(chat_id, message_id, final_text.clone())
+                .await
+        })
+        .await
+    {
+        warn!(%error, "could not finish Telegram progress message");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_inner(
     bot: &Bot,
@@ -532,12 +628,10 @@ async fn process_inner(
         .store
         .update_state(&draft.id, draft.owner_id, "encoding", None)
         .await?;
-    let _ = bot
-        .send_message(
-            ChatId(draft.chat_id),
-            "Queued. Compression is starting; use /cancel to stop this job.",
-        )
-        .await;
+    let progress = JobProgress::start(bot, ChatId(draft.chat_id)).await;
+    if let Some(progress) = &progress {
+        progress.set_phase("Compression is running; use /cancel to stop this job.");
+    }
     let encode_result = timeout(
         state.config.max_process_time,
         media::encode(&state.config, input, output, probe, &draft.settings, cancel),
@@ -550,6 +644,9 @@ async fn process_inner(
     if *cancel.borrow() {
         bail!(AppError::Cancelled);
     }
+    if let Some(progress) = &progress {
+        progress.set_phase("Compression complete. Verifying the output.");
+    }
     state
         .store
         .update_state(&draft.id, draft.owner_id, "verifying", None)
@@ -557,6 +654,9 @@ async fn process_inner(
     let bytes = media::verify_output(&state.config, output, probe, &draft.settings).await?;
     if *cancel.borrow() {
         bail!(AppError::Cancelled);
+    }
+    if let Some(progress) = &progress {
+        progress.set_phase("Output verified. Waiting for an upload slot.");
     }
     drop(encode_slot);
     let _upload_slot = tokio::select! {
@@ -570,6 +670,9 @@ async fn process_inner(
         .store
         .update_state(&draft.id, draft.owner_id, "uploading", None)
         .await?;
+    if let Some(progress) = &progress {
+        progress.set_phase("Output verified. Uploading to Telegram.");
+    }
     let source_bytes = draft.input_bytes.unwrap_or(0);
     let duration = probe.duration_seconds().unwrap_or_default();
     let savings = source_bytes.saturating_sub(bytes);
@@ -591,14 +694,16 @@ async fn process_inner(
         format!("{caption}\nThis output is larger than the original; no size saving is claimed.")
     };
     let delivery = tokio::select! {
-        result = timeout(Duration::from_secs(900), async {
-            let input_file = InputFile::file(output).file_name("tycompress.mp4");
-            if draft.settings.delivery_as_document {
-                bot.send_document(ChatId(draft.chat_id), input_file).caption(caption).await
-            } else {
-                bot.send_video(ChatId(draft.chat_id), input_file).caption(caption).supports_streaming(true).await
-            }
-        }) => result,
+        result = timeout(
+            Duration::from_secs(900),
+            send_output_with_retry(
+                bot,
+                ChatId(draft.chat_id),
+                output,
+                &caption,
+                draft.settings.delivery_as_document,
+            ),
+        ) => result,
         changed = cancel.changed() => {
             if changed.is_ok() && *cancel.borrow() {
                 state.store.update_state(&draft.id, draft.owner_id, "uncertain_delivery", Some("telegram_upload_cancelled_uncertain")).await?;
@@ -667,7 +772,35 @@ async fn process_inner(
         }
     }
     info!(draft_id = %draft.id, input_bytes = source_bytes, output_bytes = bytes, "verified output delivered");
+    if let Some(progress) = &progress {
+        progress.set_phase("Delivery complete.");
+    }
     Ok(())
+}
+
+async fn send_output_with_retry(
+    bot: &Bot,
+    chat_id: ChatId,
+    output: &Path,
+    caption: &str,
+    as_document: bool,
+) -> std::result::Result<Message, teloxide::RequestError> {
+    if as_document {
+        retry_after(|| async {
+            bot.send_document(chat_id, InputFile::file(output).file_name("tycompress.mp4"))
+                .caption(caption.to_owned())
+                .await
+        })
+        .await
+    } else {
+        retry_after(|| async {
+            bot.send_video(chat_id, InputFile::file(output).file_name("tycompress.mp4"))
+                .caption(caption.to_owned())
+                .supports_streaming(true)
+                .await
+        })
+        .await
+    }
 }
 
 fn settings_description(settings: &Settings) -> String {
@@ -769,5 +902,13 @@ mod tests {
     fn byte_format_uses_decimal_units() {
         assert_eq!(human_bytes(1_000_000), "1.0 MB");
         assert_eq!(human_bytes(512), "512 B");
+    }
+
+    #[test]
+    fn progress_text_reports_phase_and_elapsed_time_without_claiming_percent_complete() {
+        assert_eq!(
+            progress_text("Uploading to Telegram.", Duration::from_secs(65)),
+            "Uploading to Telegram.\nElapsed: 01:05"
+        );
     }
 }

@@ -6,3 +6,4 @@ pub mod jobs;
 pub mod local_api;
 pub mod media;
 pub mod storage;
+pub mod telegram;
