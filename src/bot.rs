@@ -127,7 +127,38 @@ async fn handle_message(bot: Bot, message: Message, state: AppState) -> Result<(
                 return Ok(());
             }
         };
-        bot.send_message(message.chat.id, format!("Received {file_name} ({}). Checking it now; compression won't start until you confirm.", jobs::human_bytes(known_size))).await?;
+        if let Err(error) = state
+            .disk_budget
+            .try_reserve_job(&draft.id, state.config.max_input_bytes)
+        {
+            warn!(draft_id = %draft.id, %error, "work-disk admission rejected incoming video");
+            state
+                .store
+                .set_failed(&draft.id, draft.owner_id, "work_disk_full")
+                .await?;
+            bot.send_message(message.chat.id, AppError::WorkDiskFull.user_message())
+                .await?;
+            return Ok(());
+        }
+        if let Err(error) = bot
+            .send_message(
+                message.chat.id,
+                format!(
+                    "Received {file_name} ({}). Checking it now; compression won't start until you confirm.",
+                    jobs::human_bytes(known_size)
+                ),
+            )
+            .await
+        {
+            let _ = state
+                .store
+                .set_failed(&draft.id, draft.owner_id, "acknowledgement_failed")
+                .await;
+            if let Err(cleanup_error) = jobs::cleanup_job_files(&state, &draft.id).await {
+                warn!(draft_id = %draft.id, %cleanup_error, "could not release disk reservation after acknowledgement failure");
+            }
+            return Err(error.into());
+        }
         let bot_clone = bot.clone();
         let state_clone = state.clone();
         let _ = state.cancellation_receiver(&draft.id);
@@ -831,7 +862,10 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                     && state.store.cancel_queued_job(&draft.id, owner).await?
                 {
                     state.notify_queue();
-                    let _ = tokio::fs::remove_dir_all(state.config.work_dir.join(&draft.id)).await;
+                    if let Err(error) = jobs::cleanup_job_files(&state, &draft.id).await {
+                        warn!(draft_id = %draft.id, %error, "could not remove queued job files");
+                    }
+                    state.finish(&draft.id);
                     bot.send_message(message.chat.id, "Cancelled before processing started.")
                         .await?;
                 } else {
@@ -841,8 +875,10 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                             .store
                             .update_state(&draft.id, owner, "cancelled", Some("user_cancelled"))
                             .await?;
-                        let _ =
-                            tokio::fs::remove_dir_all(state.config.work_dir.join(&draft.id)).await;
+                        if let Err(error) = jobs::cleanup_job_files(&state, &draft.id).await {
+                            warn!(draft_id = %draft.id, %error, "could not remove cancelled draft files");
+                        }
+                        state.finish(&draft.id);
                     }
                     bot.send_message(message.chat.id, "Cancellation requested. If a Telegram upload had already completed, the delivered video can't be recalled.").await?;
                 }

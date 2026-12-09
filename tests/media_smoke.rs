@@ -13,6 +13,8 @@ fn config() -> Config {
         bot_token: "test-token-not-used".into(),
         database_url: "sqlite::memory:".into(),
         work_dir: PathBuf::from("."),
+        work_disk_safety_margin_bytes: 0,
+        work_disk_encode_scratch_bytes: 0,
         lock_file: PathBuf::from("./lock"),
         ffmpeg_bin: PathBuf::from("ffmpeg"),
         ffprobe_bin: PathBuf::from("ffprobe"),

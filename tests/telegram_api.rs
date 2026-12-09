@@ -29,6 +29,7 @@ use tokio::{
 use tycompress::{
     bot,
     config::{Config, TelegramApiMode},
+    disk_quota::WorkDiskBudget,
     jobs::{self, AppState},
     storage::{Draft, Store},
 };
@@ -354,6 +355,8 @@ fn config(directory: &TempDir, api_url: Url) -> Config {
         bot_token: BOT_TOKEN.to_owned(),
         database_url: format!("sqlite://{}?mode=rwc", root.join("test.sqlite").display()),
         work_dir: root.join("work"),
+        work_disk_safety_margin_bytes: 0,
+        work_disk_encode_scratch_bytes: 0,
         lock_file: root.join("tycompress.lock"),
         ffmpeg_bin: PathBuf::from("ffmpeg"),
         ffprobe_bin: PathBuf::from("ffprobe"),
@@ -437,7 +440,9 @@ async fn setup(
     let store = Store::open(&config.database_url)
         .await
         .expect("open test database and apply migrations");
-    let state = AppState::new(config, store, "tycompress_test".to_owned());
+    let disk_budget = WorkDiskBudget::scan_with_safety_margin(&config.work_dir, 0)
+        .expect("initialize empty test work-disk budget");
+    let state = AppState::new(config, store, "tycompress_test".to_owned(), disk_budget);
     let bot = Bot::new(BOT_TOKEN).set_api_url(server.api_url.clone());
     (mock, server, bot, state)
 }
@@ -511,6 +516,11 @@ async fn confirmed_video_is_downloaded_encoded_and_uploaded_through_mock_bot_api
 
     let draft = wait_for_draft(&state.store, "configuring").await;
     assert_eq!(
+        state.disk_budget.used_bytes(),
+        byte_count as u64,
+        "the completed ingestion should be reconciled to actual input bytes"
+    );
+    assert_eq!(
         state.store.queue_depth().await.expect("read queue depth"),
         0
     );
@@ -537,6 +547,11 @@ async fn confirmed_video_is_downloaded_encoded_and_uploaded_through_mock_bot_api
     )
     .await;
     wait_for_job_state(&state.store, &draft.id, "completed").await;
+    assert_eq!(
+        state.disk_budget.used_bytes(),
+        0,
+        "delivery cleanup should release the persistent input/output reservation"
+    );
     state.stop_queue();
     timeout(Duration::from_secs(5), queue)
         .await
@@ -709,5 +724,41 @@ async fn expired_file_reference_is_reported_without_downloading_or_uploading() {
         !calls
             .iter()
             .any(|call| { call.method == "SendVideo" || call.method == "SendDocument" })
+    );
+}
+
+#[tokio::test]
+async fn work_disk_admission_rejects_before_downloading_or_creating_job_files() {
+    let directory = tempfile::tempdir().expect("create test directory");
+    let source = make_video(&directory.path().join("source.mp4")).await;
+    let byte_count = source.len();
+    let (mock, _server, bot, mut state) = setup(&directory, source).await;
+    state.disk_budget = WorkDiskBudget::new(1).expect("create intentionally tiny work budget");
+
+    dispatch_updates(
+        bot.clone(),
+        state.clone(),
+        vec![video_update(50, 51, byte_count)],
+    )
+    .await;
+
+    let calls = mock.calls().await;
+    assert!(!calls.iter().any(|call| call.method == "GetFile"));
+    assert!(calls.iter().any(|call| {
+        call.method == "SendMessage"
+            && call
+                .json
+                .as_ref()
+                .and_then(|body| body.get("text"))
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("working storage is temporarily full"))
+    }));
+    assert_eq!(state.disk_budget.used_bytes(), 0);
+    assert_eq!(
+        std::fs::read_dir(&state.config.work_dir)
+            .expect("inspect work directory")
+            .count(),
+        0,
+        "a rejected admission must not create a per-job work directory"
     );
 }

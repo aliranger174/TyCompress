@@ -666,9 +666,9 @@ impl Store {
 
     pub async fn expire_old(&self, now_epoch: i64) -> Result<Vec<String>> {
         let mut tx = self.pool.begin().await?;
-        let expiring: Vec<String> = sqlx::query_scalar("SELECT id FROM drafts WHERE expires_at <= ? AND status IN ('ingesting','configuring','awaiting_size','queued','completed','failed','cancelled','interrupted','expired') AND (status NOT IN ('queued','ingesting') OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
+        let expiring: Vec<String> = sqlx::query_scalar("SELECT id FROM drafts WHERE expires_at <= ? AND status IN ('configuring','awaiting_size','queued','completed','failed','cancelled','interrupted','expired') AND (status != 'queued' OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
             .bind(now_epoch).fetch_all(&mut *tx).await?;
-        sqlx::query("UPDATE drafts SET status = 'expired', revision = revision + 1, last_error_code = 'draft_expired', updated_at = ? WHERE expires_at <= ? AND status IN ('ingesting','configuring','awaiting_size','queued') AND (status NOT IN ('queued','ingesting') OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
+        sqlx::query("UPDATE drafts SET status = 'expired', revision = revision + 1, last_error_code = 'draft_expired', updated_at = ? WHERE expires_at <= ? AND status IN ('configuring','awaiting_size','queued') AND (status != 'queued' OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
             .bind(now_epoch).bind(now_epoch).execute(&mut *tx).await?;
         sqlx::query("UPDATE jobs SET state = 'failed', error_code = 'draft_expired', finished_at = ?, updated_at = ? WHERE state = 'queued' AND id IN (SELECT id FROM drafts WHERE status = 'expired')")
             .bind(now_epoch).bind(now_epoch).execute(&mut *tx).await?;
@@ -1161,6 +1161,37 @@ mod tests {
                 .await
                 .expect("load expired draft")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn expiration_does_not_return_or_delete_an_active_ingestion() {
+        let (_directory, store) = store().await;
+        let expired_at = now().saturating_sub(60);
+        let (draft, created) = store
+            .create_draft(
+                33,
+                33,
+                3,
+                "file-ingesting-expired",
+                None,
+                "source.mp4",
+                expired_at,
+            )
+            .await
+            .expect("create ingesting draft");
+        assert!(created);
+
+        let cleanup_ids = store.expire_old(now()).await.expect("expire old drafts");
+        assert!(!cleanup_ids.contains(&draft.id));
+        assert_eq!(
+            store
+                .get_draft(&draft.id, draft.owner_id)
+                .await
+                .expect("load active ingestion")
+                .expect("active ingestion remains until its worker stops")
+                .status,
+            "ingesting"
         );
     }
 }

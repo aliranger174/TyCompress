@@ -6,6 +6,8 @@ pub enum AppError {
     UnsupportedInput,
     #[error("input_too_large")]
     InputTooLarge,
+    #[error("work_disk_full")]
+    WorkDiskFull,
     #[error("invalid_media")]
     InvalidMedia,
     #[error("resource_limit")]
@@ -34,6 +36,9 @@ impl AppError {
             }
             Self::InputTooLarge => {
                 "That video is over this bot's current input limit. Send a smaller file or ask the operator about the configured limit."
+            }
+            Self::WorkDiskFull => {
+                "The bot's working storage is temporarily full. Try again later or contact the bot operator."
             }
             Self::InvalidMedia => {
                 "This file doesn't contain a valid supported video stream. Try another video."

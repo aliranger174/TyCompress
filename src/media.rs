@@ -287,6 +287,25 @@ pub async fn encode(
     let (width, height) = planned_dimensions(probe, settings)?;
     let audio = probe.audio();
     let duration = selected_duration(probe, settings)?;
+    let input_bytes = tokio::fs::metadata(input)
+        .await
+        .context("could not inspect input size for work-disk admission")?
+        .len();
+    let output_limit = config
+        .max_output_bytes
+        .min(config.telegram_upload_limit_bytes);
+    let scratch_bytes = if settings.mode == RateMode::TargetSize {
+        config.work_disk_encode_scratch_bytes
+    } else {
+        0
+    };
+    let max_work_bytes = input_bytes
+        .checked_add(output_limit)
+        .and_then(|bytes| bytes.checked_add(scratch_bytes))
+        .ok_or(AppError::WorkDiskFull)?;
+    let work_dir = output
+        .parent()
+        .context("output path has no job working directory")?;
     let video_rate = if settings.mode == RateMode::TargetSize {
         let target = settings
             .target_bytes
@@ -322,6 +341,8 @@ pub async fn encode(
             width,
             height,
             duration,
+            work_dir,
+            max_work_bytes,
             cancel,
         )
         .await;
@@ -352,6 +373,8 @@ pub async fn encode(
             duration,
             rate,
             attempt,
+            work_dir,
+            max_work_bytes,
             cancel,
         )
         .await?;
@@ -393,6 +416,8 @@ async fn build_and_run(
     width: u32,
     height: u32,
     duration: f64,
+    work_dir: &Path,
+    max_work_bytes: u64,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     if settings.mode != RateMode::Quality {
@@ -427,7 +452,16 @@ async fn build_and_run(
         "-y".into(),
         output.to_string_lossy().into_owned(),
     ]);
-    run_ffmpeg(config, &args, duration, Some(output), cancel).await
+    run_ffmpeg(
+        config,
+        &args,
+        duration,
+        Some(output),
+        work_dir,
+        max_work_bytes,
+        cancel,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,6 +477,8 @@ async fn run_at_rate(
     duration: f64,
     rate: u64,
     attempt: usize,
+    work_dir: &Path,
+    max_work_bytes: u64,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let passlog = output.with_extension(format!("retry-{attempt}"));
@@ -473,7 +509,17 @@ async fn run_at_rate(
         "-y".into(),
         null_output().into(),
     ]);
-    if let Err(error) = run_ffmpeg(config, &first, duration, None, cancel).await {
+    if let Err(error) = run_ffmpeg(
+        config,
+        &first,
+        duration,
+        None,
+        work_dir,
+        max_work_bytes,
+        cancel,
+    )
+    .await
+    {
         remove_passlogs(&passlog).await;
         return Err(error);
     }
@@ -506,7 +552,16 @@ async fn run_at_rate(
         "-y".into(),
         output.to_string_lossy().into_owned(),
     ]);
-    let result = run_ffmpeg(config, &second, duration, Some(output), cancel).await;
+    let result = run_ffmpeg(
+        config,
+        &second,
+        duration,
+        Some(output),
+        work_dir,
+        max_work_bytes,
+        cancel,
+    )
+    .await;
     remove_passlogs(&passlog).await;
     result
 }
@@ -602,6 +657,8 @@ async fn run_ffmpeg(
     args: &[String],
     duration: f64,
     output_path: Option<&Path>,
+    work_dir: &Path,
+    max_work_bytes: u64,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let mut command = Command::new(&config.ffmpeg_bin);
@@ -677,7 +734,22 @@ async fn run_ffmpeg(
                 if let Some(path) = output_path { let _ = tokio::fs::remove_file(path).await; }
                 bail!(AppError::Timeout);
             }
-            _ = disk_check.tick(), if output_path.is_some() => {
+            _ = disk_check.tick() => {
+                match directory_bytes(work_dir).await {
+                    Ok(bytes) if bytes > max_work_bytes => {
+                        crate::process_group::terminate_process_group(&mut child, Duration::from_secs(2)).await;
+                        let _ = stderr_task.await;
+                        if let Some(path) = output_path { let _ = tokio::fs::remove_file(path).await; }
+                        bail!(AppError::WorkDiskFull);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        crate::process_group::terminate_process_group(&mut child, Duration::from_secs(2)).await;
+                        let _ = stderr_task.await;
+                        if let Some(path) = output_path { let _ = tokio::fs::remove_file(path).await; }
+                        return Err(error).context("could not monitor job working-directory size");
+                    }
+                }
                 if let Some(path) = output_path {
                     match tokio::fs::metadata(path).await {
                         Ok(metadata) if metadata.len() > output_limit => {
@@ -729,7 +801,44 @@ async fn run_ffmpeg(
         debug!(diagnostic = %stderr_text, "FFmpeg failed");
         bail!(AppError::EncodeFailed);
     }
+    match directory_bytes(work_dir).await {
+        Ok(bytes) if bytes > max_work_bytes => {
+            if let Some(path) = output_path {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            bail!(AppError::WorkDiskFull);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            if let Some(path) = output_path {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            return Err(error).context("could not verify job working-directory size");
+        }
+    }
     Ok(())
+}
+
+pub(crate) async fn directory_bytes(root: &Path) -> std::io::Result<u64> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut total = 0_u64;
+    while let Some(directory) = pending.pop() {
+        let mut entries = tokio::fs::read_dir(directory).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let file_type = entry.file_type().await?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            } else if file_type.is_file() {
+                total = total
+                    .checked_add(entry.metadata().await?.len())
+                    .ok_or_else(|| std::io::Error::other("job working-directory size overflow"))?;
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn parse_ffmpeg_time(value: &str) -> Option<f64> {
@@ -896,5 +1005,27 @@ mod tests {
             ],
         };
         assert!(probe.video().is_ok_and(|stream| stream.index == 1));
+    }
+
+    #[tokio::test]
+    async fn directory_size_monitor_counts_nested_regular_files() {
+        let directory = tempfile::tempdir().expect("create temporary work directory");
+        let nested = directory.path().join("logs");
+        tokio::fs::create_dir(&nested)
+            .await
+            .expect("create nested scratch directory");
+        tokio::fs::write(directory.path().join("source.bin"), [0_u8; 7])
+            .await
+            .expect("write input fixture");
+        tokio::fs::write(nested.join("pass.log"), [0_u8; 5])
+            .await
+            .expect("write encoder log fixture");
+
+        assert_eq!(
+            directory_bytes(directory.path())
+                .await
+                .expect("measure directory"),
+            12
+        );
     }
 }

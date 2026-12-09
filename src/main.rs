@@ -15,6 +15,7 @@ use tracing_subscriber::EnvFilter;
 use tycompress::{
     bot,
     config::{Config, TelegramApiMode},
+    disk_quota::WorkDiskBudget,
     jobs::{self, AppState},
     media,
     storage::Store,
@@ -62,6 +63,15 @@ async fn main() -> Result<()> {
             "removed orphaned work directories during startup"
         );
     }
+    let disk_budget = WorkDiskBudget::scan_with_safety_margin(
+        &config.work_dir,
+        config.work_disk_safety_margin_bytes,
+    )?;
+    info!(
+        used_bytes = disk_budget.used_bytes(),
+        limit_bytes = disk_budget.limit_bytes(),
+        "work-disk budget initialized from retained files and available space"
+    );
 
     let bot = Bot::new(config.bot_token.clone()).set_api_url(config.telegram_api_url.clone());
     let me = bot
@@ -72,7 +82,7 @@ async fn main() -> Result<()> {
     bot::register_commands(&bot)
         .await
         .map_err(|_| anyhow::anyhow!("Telegram could not register bot commands"))?;
-    let state = AppState::new(config.clone(), store, username.clone());
+    let state = AppState::new(config.clone(), store, username.clone(), disk_budget);
 
     let health_listener = TcpListener::bind(&config.health_addr)
         .await

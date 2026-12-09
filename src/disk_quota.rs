@@ -192,6 +192,33 @@ impl WorkDiskBudget {
         Ok(())
     }
 
+    /// Record actual bytes left on disk after cleanup fails, even when usage is over the limit.
+    /// New reservations remain blocked until usage falls back under the configured ceiling.
+    pub fn reconcile_job_usage(
+        &self,
+        job_id: &str,
+        actual_bytes: u64,
+    ) -> Result<(), DiskBudgetError> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let previous = state
+            .job_bytes
+            .get(job_id)
+            .copied()
+            .ok_or_else(|| DiskBudgetError::ReservationMissing(job_id.to_owned()))?;
+        let next_used = state
+            .used_bytes
+            .checked_sub(previous)
+            .and_then(|used| used.checked_add(actual_bytes))
+            .ok_or(DiskBudgetError::Overflow)?;
+        state.job_bytes.insert(job_id.to_owned(), actual_bytes);
+        state.used_bytes = next_used;
+        Ok(())
+    }
+
     pub fn release_job(&self, job_id: &str) -> Option<u64> {
         let mut state = self
             .inner
@@ -319,6 +346,25 @@ mod tests {
         assert_eq!(budget.release_job("job-a"), Some(60));
         assert_eq!(budget.used_bytes(), 0);
         assert_eq!(budget.release_job("job-a"), None);
+    }
+
+    #[test]
+    fn cleanup_reconciliation_records_actual_usage_even_over_limit() {
+        let budget = WorkDiskBudget::new(100).expect("create budget");
+        budget.try_reserve_job("job-a", 40).expect("reserve job");
+
+        budget
+            .reconcile_job_usage("job-a", 120)
+            .expect("account files left after failed cleanup");
+        assert_eq!(budget.used_bytes(), 120);
+        assert!(matches!(
+            budget.try_reserve_job("job-b", 1),
+            Err(DiskBudgetError::LimitExceeded { .. })
+        ));
+        budget
+            .reconcile_job_usage("job-a", 50)
+            .expect("record smaller actual remainder after partial cleanup");
+        assert_eq!(budget.used_bytes(), 50);
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub struct Config {
     pub bot_token: String,
     pub database_url: String,
     pub work_dir: PathBuf,
+    pub work_disk_safety_margin_bytes: u64,
+    pub work_disk_encode_scratch_bytes: u64,
     pub lock_file: PathBuf,
     pub ffmpeg_bin: PathBuf,
     pub ffprobe_bin: PathBuf,
@@ -72,6 +74,14 @@ impl Config {
             bot_token,
             database_url: value("DATABASE_URL", "sqlite://./data/tycompress.sqlite?mode=rwc")?,
             work_dir: PathBuf::from(value("WORK_DIR", "./work")?),
+            work_disk_safety_margin_bytes: number(
+                "WORK_DISK_SAFETY_MARGIN_BYTES",
+                crate::disk_quota::DEFAULT_FREE_SPACE_MARGIN_BYTES,
+            )?,
+            work_disk_encode_scratch_bytes: number(
+                "WORK_DISK_ENCODE_SCRATCH_BYTES",
+                64 * 1024 * 1024,
+            )?,
             lock_file: PathBuf::from(value("LOCK_FILE", "./data/tycompress.lock")?),
             ffmpeg_bin: PathBuf::from(value("FFMPEG_BIN", "ffmpeg")?),
             ffprobe_bin: PathBuf::from(value("FFPROBE_BIN", "ffprobe")?),
@@ -123,6 +133,13 @@ impl Config {
         }
         if self.max_input_bytes == 0 || self.max_output_bytes == 0 {
             bail!("application input and output byte limits must be positive");
+        }
+        if self
+            .max_output_bytes
+            .checked_add(self.work_disk_encode_scratch_bytes)
+            .is_none()
+        {
+            bail!("work-disk output and encoder scratch reservation overflows bytes");
         }
         if self.telegram_download_limit_bytes == 0 || self.telegram_upload_limit_bytes == 0 {
             bail!("Telegram transport byte limits must be positive");

@@ -8,6 +8,12 @@ An incoming supported video is admitted to SQLite in one transaction before TyCo
 
 Pressing Compress stores an immutable settings snapshot and a queued job in the same transaction before the bot reports that the job was accepted. The bounded dispatcher uses persistent SQLite claims, schedules users round-robin, and allows at most one claimed job per user. `MAX_QUEUE` bounds both globally active drafts/jobs and waiting jobs; `ENCODE_CONCURRENCY` bounds simultaneous encodes. The default is one global encode at a time.
 
+## Work-disk admission
+
+At startup the app totals retained files under `WORK_DIR` and computes an application-level ceiling from that usage plus currently available filesystem space, less `WORK_DISK_SAFETY_MARGIN_BYTES` (default 256 MiB). Each incoming job reserves `APP_MAX_INPUT_BYTES` before `getFile`; after download, the reservation shrinks to actual input bytes. Before encoding, the job reserves the effective output cap and, for target-size mode, `WORK_DISK_ENCODE_SCRATCH_BYTES` (default 64 MiB). FFmpeg runs in a process group, and the worker checks the complete job directory against the reserved bound every 250 ms, stopping the group and deleting partial output if it grows past the cap. On cleanup, reservations are released only after files are removed; if removal fails, actual remaining usage is reconciled. Startup recovery rebuilds the budget from disk.
+
+This is an application-level reservation, not an OS-enforced quota. Another process can consume filesystem space after startup, so use a dedicated filesystem or host/container quota and monitor free space. The safety margin protects capacity for SQLite, logs, and other host activity but cannot prevent external writes.
+
 ## Restart recovery
 
 At startup TyCompress runs migrations and reconciles stored state before polling:
@@ -34,10 +40,10 @@ For progress-message requests and media delivery, an explicit Telegram `retry_af
 
 ## Shutdown and backups
 
-SIGINT/SIGTERM stops new polling, signals active work to cancel, and allows up to ten seconds for the queue dispatcher and workers to finish. Remaining tasks are terminated after that grace period; FFmpeg children are configured to be killed when their owning task is dropped. A cancellation during Telegram upload can still leave delivery uncertain.
+SIGINT/SIGTERM stops new polling, signals active work to cancel, and allows up to ten seconds for the queue dispatcher and workers to finish. FFmpeg runs in its own process group; cancellation and per-job timeouts send TERM, wait two seconds, then send KILL and reap the child. A cancellation during Telegram upload can still leave delivery uncertain.
 
 SQLite uses WAL mode and a five-second busy timeout. For a consistent backup, stop the bot first or use SQLite's online backup mechanism. Do not copy only the main database file while it is live and ignore its WAL sidecar. Encrypt and access-control backups because they can contain Telegram file references and saved preferences.
 
 ## Known operational gaps
 
-This build does not yet provide a mock Bot API integration suite, a general retry layer for every Telegram method, update-ID deduplication beyond submission/callback idempotency, host disk reservations or quotas, or a persistent user-facing retry action for failed uploads. Configure filesystem capacity and container CPU/memory limits at the host, monitor disk use, and do not expose the bot as a high-volume public service without further hardening.
+This build does not yet provide a general retry layer for every Telegram method, update-ID deduplication beyond submission/callback idempotency, or a persistent user-facing retry action for failed uploads. The work-disk budget is not a kernel-enforced quota. Configure host/container disk capacity and CPU/memory limits, monitor disk use, and do not expose the bot as a high-volume public service without further hardening.

@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use teloxide::{
+    RequestError,
     net::Download,
     prelude::*,
     types::{FileId, InputFile, MessageId},
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{Config, TelegramApiMode},
+    disk_quota::WorkDiskBudget,
     domain::{RateMode, Resolution, Settings},
     error::AppError,
     media::{self, Probe},
@@ -41,13 +43,19 @@ pub struct AppState {
     pub ingest_slots: Arc<Semaphore>,
     pub encode_slots: Arc<Semaphore>,
     pub upload_slots: Arc<Semaphore>,
+    pub disk_budget: WorkDiskBudget,
     pub cancellations: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     queue_changed: Arc<Notify>,
     queue_shutdown: watch::Sender<bool>,
 }
 
 impl AppState {
-    pub fn new(config: Config, store: Store, bot_username: String) -> Self {
+    pub fn new(
+        config: Config,
+        store: Store,
+        bot_username: String,
+        disk_budget: WorkDiskBudget,
+    ) -> Self {
         let (queue_shutdown, _) = watch::channel(false);
         Self {
             ingest_slots: Arc::new(Semaphore::new(config.ingest_concurrency)),
@@ -56,6 +64,7 @@ impl AppState {
             config: Arc::new(config),
             bot_username: Arc::new(bot_username),
             store,
+            disk_budget,
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             queue_changed: Arc::new(Notify::new()),
             queue_shutdown,
@@ -175,7 +184,7 @@ pub async fn run_queue_dispatcher(bot: Bot, state: AppState) -> Result<()> {
                                     None
                                 }
                             };
-                            if let Err(cleanup_error) = fs::remove_dir_all(job_dir(&state.config.work_dir, &job_id)).await {
+                            if let Err(cleanup_error) = cleanup_job_files(&state, &job_id).await {
                                 if cleanup_error.kind() != std::io::ErrorKind::NotFound {
                                     warn!(draft_id = %job_id, %cleanup_error, "could not remove files after worker panic");
                                 }
@@ -203,7 +212,7 @@ pub async fn run_queue_dispatcher(bot: Bot, state: AppState) -> Result<()> {
                     Ok(expired) => {
                         for id in expired {
                             if Uuid::parse_str(&id).is_ok() {
-                                if let Err(error) = fs::remove_dir_all(job_dir(&state.config.work_dir, &id)).await {
+                                if let Err(error) = cleanup_job_files(&state, &id).await {
                                     if error.kind() != std::io::ErrorKind::NotFound {
                                         warn!(draft_id = %id, %error, "could not remove expired job files");
                                     }
@@ -256,14 +265,23 @@ pub async fn ingest(bot: Bot, state: AppState, draft: Draft) {
             {
                 warn!(draft_id = %draft.id, %error, "failed to persist ingestion result");
                 fail_ingest(&bot, &state, &draft, AppError::Database.user_message()).await;
-                let _ = fs::remove_dir_all(job_dir(&state.config.work_dir, &draft.id)).await;
                 return;
             }
             let updated = match state.store.get_draft(&draft.id, draft.owner_id).await {
                 Ok(Some(value)) => value,
-                Ok(None) => return,
+                Ok(None) => {
+                    if let Err(error) = cleanup_job_files(&state, &draft.id).await {
+                        warn!(draft_id = %draft.id, %error, "could not remove files for deleted ingested draft");
+                    }
+                    state.finish(&draft.id);
+                    return;
+                }
                 Err(error) => {
                     warn!(draft_id = %draft.id, %error, "failed to reload ingested draft");
+                    if let Err(cleanup_error) = cleanup_job_files(&state, &draft.id).await {
+                        warn!(draft_id = %draft.id, %cleanup_error, "could not remove files after ingestion state reload failed");
+                    }
+                    state.finish(&draft.id);
                     return;
                 }
             };
@@ -403,6 +421,13 @@ async fn ingest_inner(bot: &Bot, state: &AppState, draft: &Draft) -> Result<(Pat
     if received == 0 {
         bail!(AppError::InvalidMedia);
     }
+    state
+        .disk_budget
+        .resize_job(&draft.id, received)
+        .map_err(|error| {
+            warn!(draft_id = %draft.id, %error, "could not reconcile downloaded input with work-disk budget");
+            anyhow::anyhow!(AppError::WorkDiskFull)
+        })?;
     let probe = media::probe_file(&state.config, &input).await?;
     Ok((input, received, probe))
 }
@@ -416,7 +441,9 @@ async fn fail_ingest(bot: &Bot, state: &AppState, draft: &Draft, message: &str) 
         warn!(draft_id = %draft.id, %error, "could not persist ingestion failure");
     }
     let _ = bot.send_message(ChatId(draft.chat_id), message).await;
-    let _ = fs::remove_dir_all(job_dir(&state.config.work_dir, &draft.id)).await;
+    if let Err(error) = cleanup_job_files(state, &draft.id).await {
+        warn!(draft_id = %draft.id, %error, "could not remove failed ingestion files");
+    }
     state.finish(&draft.id);
 }
 
@@ -438,7 +465,9 @@ pub async fn process_confirmed(
         let _ = bot
             .send_message(ChatId(draft.chat_id), AppError::InvalidMedia.user_message())
             .await;
-        let _ = fs::remove_dir_all(&directory).await;
+        if let Err(error) = cleanup_job_files(&state, &draft.id).await {
+            warn!(draft_id = %draft.id, %error, "could not remove files for job with missing input");
+        }
         state.finish(&draft.id);
         return;
     };
@@ -456,7 +485,9 @@ pub async fn process_confirmed(
             let _ = bot
                 .send_message(ChatId(draft.chat_id), AppError::InvalidMedia.user_message())
                 .await;
-            let _ = fs::remove_dir_all(&directory).await;
+            if let Err(error) = cleanup_job_files(&state, &draft.id).await {
+                warn!(draft_id = %draft.id, %error, "could not remove files for job with invalid probe data");
+            }
             state.finish(&draft.id);
             return;
         }
@@ -475,12 +506,15 @@ pub async fn process_confirmed(
     if let Err(error) = result {
         let known = error.downcast_ref::<AppError>();
         let is_cancelled = known.is_some_and(|value| matches!(value, AppError::Cancelled));
+        let telegram_rejected = error.to_string().contains("telegram_rejected");
         let delivery_state_uncertain = error.to_string().contains("upload_cancelled_uncertain")
             || error.to_string().contains("delivery_recording_uncertain");
         let user_message = if error.to_string().contains("delivery_recording_uncertain") {
             "Telegram accepted the video, but I couldn't save its delivery record. Check this chat before retrying; the job may not appear as completed in /status.".to_owned()
         } else if error.to_string().contains("upload_cancelled_uncertain") {
             "Cancellation arrived during upload. Telegram may already have received the video; check the chat before retrying.".to_owned()
+        } else if telegram_rejected {
+            "Telegram rejected the upload. Check that the bot can still send to your chat, then try again later.".to_owned()
         } else {
             known.map_or_else(|| {
             let text = error.to_string();
@@ -500,6 +534,10 @@ pub async fn process_confirmed(
             "telegram_delivery_record_uncertain"
         } else if error.to_string().contains("upload_cancelled_uncertain") {
             "telegram_upload_cancelled_uncertain"
+        } else if telegram_rejected {
+            "telegram_rejected"
+        } else if known.is_some_and(|value| matches!(value, AppError::WorkDiskFull)) {
+            "work_disk_full"
         } else if is_cancelled {
             "cancelled"
         } else {
@@ -512,7 +550,9 @@ pub async fn process_confirmed(
         let _ = bot.send_message(ChatId(draft.chat_id), user_message).await;
         warn!(draft_id = %draft.id, error = %redact_token(&format!("{error:#}"), &state.config.bot_token), "job did not complete");
     }
-    let _ = fs::remove_dir_all(&directory).await;
+    if let Err(error) = cleanup_job_files(&state, &draft.id).await {
+        warn!(draft_id = %draft.id, %error, "could not remove terminal job files");
+    }
     state.finish(&draft.id);
 }
 
@@ -624,6 +664,25 @@ async fn process_inner(
         permit = timeout(Duration::from_secs(600), state.encode_slots.acquire()) => permit.context("encoding queue wait timed out")??,
         _ = cancel.changed() => bail!(AppError::Cancelled),
     };
+    let output_limit = state
+        .config
+        .max_output_bytes
+        .min(state.config.telegram_upload_limit_bytes);
+    let scratch_reserve = if draft.settings.mode == RateMode::TargetSize {
+        state.config.work_disk_encode_scratch_bytes
+    } else {
+        0
+    };
+    let reservation_bytes = output_limit
+        .checked_add(scratch_reserve)
+        .ok_or_else(|| anyhow::anyhow!(AppError::WorkDiskFull))?;
+    let output_reservation = state
+        .disk_budget
+        .reserve_output(&draft.id, reservation_bytes)
+        .map_err(|error| {
+            warn!(draft_id = %draft.id, %error, "work-disk admission rejected output reservation");
+            anyhow::anyhow!(AppError::WorkDiskFull)
+        })?;
     state
         .store
         .update_state(&draft.id, draft.owner_id, "encoding", None)
@@ -632,14 +691,25 @@ async fn process_inner(
     if let Some(progress) = &progress {
         progress.set_phase("Compression is running; use /cancel to stop this job.");
     }
-    let encode_result = timeout(
-        state.config.max_process_time,
-        media::encode(&state.config, input, output, probe, &draft.settings, cancel),
-    )
-    .await;
-    match encode_result {
-        Ok(result) => result?,
-        Err(_) => bail!(AppError::Timeout),
+    let mut encode_cancel = cancel.clone();
+    let encode = media::encode(
+        &state.config,
+        input,
+        output,
+        probe,
+        &draft.settings,
+        &mut encode_cancel,
+    );
+    tokio::pin!(encode);
+    tokio::select! {
+        biased;
+        result = &mut encode => result?,
+        _ = tokio::time::sleep(state.config.max_process_time) => {
+            // Let run_ffmpeg observe cancellation and terminate/reap its entire process group.
+            state.cancel(&draft.id);
+            let _ = timeout(Duration::from_secs(5), &mut encode).await;
+            bail!(AppError::Timeout);
+        }
     }
     if *cancel.borrow() {
         bail!(AppError::Cancelled);
@@ -655,6 +725,12 @@ async fn process_inner(
     if *cancel.borrow() {
         bail!(AppError::Cancelled);
     }
+    output_reservation
+        .commit_to_job(&draft.id, bytes)
+        .map_err(|error| {
+            warn!(draft_id = %draft.id, %error, "could not commit encoded output to work-disk accounting");
+            anyhow::anyhow!(AppError::WorkDiskFull)
+        })?;
     if let Some(progress) = &progress {
         progress.set_phase("Output verified. Waiting for an upload slot.");
     }
@@ -714,6 +790,18 @@ async fn process_inner(
     };
     let delivered = match delivery {
         Ok(Ok(message)) => message,
+        Ok(Err(error)) if is_telegram_rejection(&error) => {
+            state
+                .store
+                .update_state(
+                    &draft.id,
+                    draft.owner_id,
+                    "failed",
+                    Some("telegram_rejected"),
+                )
+                .await?;
+            bail!("telegram_rejected: {error}");
+        }
         Ok(Err(error)) => {
             state
                 .store
@@ -841,6 +929,37 @@ fn job_dir(work_dir: &Path, draft_id: &str) -> PathBuf {
     work_dir.join(draft_id)
 }
 
+pub async fn cleanup_job_files(state: &AppState, draft_id: &str) -> std::io::Result<()> {
+    if Uuid::parse_str(draft_id).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid job identifier for work-directory cleanup",
+        ));
+    }
+    let directory = job_dir(&state.config.work_dir, draft_id);
+    match fs::remove_dir_all(&directory).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            match media::directory_bytes(&directory).await {
+                Ok(bytes) => {
+                    if let Err(accounting_error) =
+                        state.disk_budget.reconcile_job_usage(draft_id, bytes)
+                    {
+                        warn!(draft_id = %draft_id, %accounting_error, "could not account for files left after cleanup failure");
+                    }
+                }
+                Err(accounting_error) => {
+                    warn!(draft_id = %draft_id, %accounting_error, "could not measure files left after cleanup failure");
+                }
+            }
+            return Err(error);
+        }
+    }
+    state.disk_budget.release_job(draft_id);
+    Ok(())
+}
+
 async fn set_private_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -894,6 +1013,13 @@ fn redact_token(error: &str, token: &str) -> String {
     }
 }
 
+fn is_telegram_rejection(error: &RequestError) -> bool {
+    matches!(
+        error,
+        RequestError::Api(_) | RequestError::MigrateToChatId(_) | RequestError::RetryAfter(_)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1036,11 @@ mod tests {
             progress_text("Uploading to Telegram.", Duration::from_secs(65)),
             "Uploading to Telegram.\nElapsed: 01:05"
         );
+    }
+
+    #[test]
+    fn exhausted_retry_after_is_a_definite_telegram_rejection() {
+        let error = RequestError::RetryAfter(teloxide::types::Seconds::from_seconds(0));
+        assert!(is_telegram_rejection(&error));
     }
 }
