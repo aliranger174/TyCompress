@@ -1,0 +1,29 @@
+# Opt-in local Telegram Bot API overlay.
+# Start the API service first, then start the bot, as described in README.md.
+services:
+  bot:
+    user: "101:101"
+    environment:
+      TELEGRAM_API_MODE: local
+      TELEGRAM_API_URL: http://telegram-bot-api:8081
+      TELEGRAM_LOCAL_FILE_ROOT: /var/lib/telegram-bot-api
+      TELEGRAM_DOWNLOAD_LIMIT_BYTES: "18446744073709551615"
+      TELEGRAM_UPLOAD_LIMIT_BYTES: "2000000000"
+    volumes:
+      - telegram-api-data:/var/lib/telegram-bot-api:ro
+
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:10.5
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:?Set TELEGRAM_API_ID in .env}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:?Set TELEGRAM_API_HASH in .env}
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - telegram-api-data:/var/lib/telegram-bot-api
+    expose:
+      - "8081"
+    # No host port is published; the service stays on Compose's private network.
+
+volumes:
+  telegram-api-data:
