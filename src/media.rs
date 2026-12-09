@@ -427,7 +427,7 @@ async fn build_and_run(
         "-y".into(),
         output.to_string_lossy().into_owned(),
     ]);
-    run_ffmpeg(config, &args, duration, cancel).await
+    run_ffmpeg(config, &args, duration, Some(output), cancel).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -473,7 +473,7 @@ async fn run_at_rate(
         "-y".into(),
         null_output().into(),
     ]);
-    if let Err(error) = run_ffmpeg(config, &first, duration, cancel).await {
+    if let Err(error) = run_ffmpeg(config, &first, duration, None, cancel).await {
         remove_passlogs(&passlog).await;
         return Err(error);
     }
@@ -506,7 +506,7 @@ async fn run_at_rate(
         "-y".into(),
         output.to_string_lossy().into_owned(),
     ]);
-    let result = run_ffmpeg(config, &second, duration, cancel).await;
+    let result = run_ffmpeg(config, &second, duration, Some(output), cancel).await;
     remove_passlogs(&passlog).await;
     result
 }
@@ -601,6 +601,7 @@ async fn run_ffmpeg(
     config: &Config,
     args: &[String],
     duration: f64,
+    output_path: Option<&Path>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let mut command = Command::new(&config.ffmpeg_bin);
@@ -611,6 +612,7 @@ async fn run_ffmpeg(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::process_group::isolate_process_group(&mut command);
     let mut child = command.spawn().context("failed to start FFmpeg")?;
     let stdout = child
         .stdout
@@ -639,6 +641,13 @@ async fn run_ffmpeg(
     let mut progress = BufReader::new(stdout).lines();
     let mut latest = 0.0_f64;
     let deadline = tokio::time::Instant::now() + config.max_process_time;
+    let output_limit = config
+        .max_output_bytes
+        .min(config.telegram_upload_limit_bytes);
+    let mut disk_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(250),
+        Duration::from_millis(250),
+    );
     loop {
         tokio::select! {
             line = progress.next_line() => {
@@ -656,24 +665,66 @@ async fn run_ffmpeg(
             }
             changed = cancel.changed() => {
                 if changed.is_ok() && *cancel.borrow() {
-                    let _ = child.start_kill();
-                    let _ = timeout(Duration::from_secs(3), child.wait()).await;
+                    crate::process_group::terminate_process_group(&mut child, Duration::from_secs(2)).await;
                     let _ = stderr_task.await;
+                    if let Some(path) = output_path { let _ = tokio::fs::remove_file(path).await; }
                     bail!(AppError::Cancelled);
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(3), child.wait()).await;
+                crate::process_group::terminate_process_group(&mut child, Duration::from_secs(2)).await;
                 let _ = stderr_task.await;
+                if let Some(path) = output_path { let _ = tokio::fs::remove_file(path).await; }
                 bail!(AppError::Timeout);
+            }
+            _ = disk_check.tick(), if output_path.is_some() => {
+                if let Some(path) = output_path {
+                    match tokio::fs::metadata(path).await {
+                        Ok(metadata) if metadata.len() > output_limit => {
+                            crate::process_group::terminate_process_group(&mut child, Duration::from_secs(2)).await;
+                            let _ = stderr_task.await;
+                            let _ = tokio::fs::remove_file(path).await;
+                            bail!(AppError::OutputInvalid);
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            crate::process_group::terminate_process_group(&mut child, Duration::from_secs(2)).await;
+                            let _ = stderr_task.await;
+                            let _ = tokio::fs::remove_file(path).await;
+                            return Err(error).context("could not monitor FFmpeg output size");
+                        }
+                    }
+                }
             }
         }
     }
-    let status = timeout(Duration::from_secs(10), child.wait())
-        .await
-        .context("timed out waiting for FFmpeg exit")??;
+    let status = match timeout(Duration::from_secs(10), child.wait()).await {
+        Ok(result) => result.context("could not wait for FFmpeg exit")?,
+        Err(error) => {
+            crate::process_group::terminate_process_group(&mut child, Duration::from_secs(2)).await;
+            let _ = stderr_task.await;
+            if let Some(path) = output_path {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            return Err(error).context("timed out waiting for FFmpeg exit");
+        }
+    };
     let stderr_text = stderr_task.await.context("FFmpeg stderr reader failed")?;
+    if let Some(path) = output_path {
+        match tokio::fs::metadata(path).await {
+            Ok(metadata) if metadata.len() > output_limit => {
+                let _ = tokio::fs::remove_file(path).await;
+                bail!(AppError::OutputInvalid);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = tokio::fs::remove_file(path).await;
+                return Err(error).context("could not inspect FFmpeg output size");
+            }
+        }
+    }
     if !status.success() {
         debug!(diagnostic = %stderr_text, "FFmpeg failed");
         bail!(AppError::EncodeFailed);

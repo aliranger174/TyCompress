@@ -168,3 +168,32 @@ async fn real_quality_output_applies_custom_crf_fixed_rate_and_trim() {
     );
     assert!((output_probe.duration_seconds().expect("output duration") - 4.0).abs() < 0.1);
 }
+
+#[tokio::test]
+async fn quality_encode_stops_and_removes_partial_output_above_disk_cap() {
+    let dir = tempdir().expect("temporary directory");
+    let source = dir.path().join("source.mp4");
+    let output = dir.path().join("oversized-output.mp4");
+    create_fixture(&source).await;
+
+    let mut config = config();
+    config.max_output_bytes = 1_024;
+    let probe = media::probe_file(&config, &source)
+        .await
+        .expect("probe fixture");
+    let settings = Settings {
+        crf: 0,
+        ..Settings::default()
+    };
+    let (_tx, mut cancel) = watch::channel(false);
+
+    let result = media::encode(&config, &source, &output, &probe, &settings, &mut cancel).await;
+    assert!(
+        result.is_err(),
+        "output over the disk cap must stop encoding"
+    );
+    assert!(
+        tokio::fs::metadata(&output).await.is_err(),
+        "partial output must be removed"
+    );
+}
