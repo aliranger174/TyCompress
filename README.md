@@ -7,7 +7,7 @@ TyCompress is a single-instance Rust Telegram bot that accepts videos in private
 
 The implemented submission path accepts Telegram videos and video documents with MP4, MOV, MKV, WebM, or AVI hints; `ffprobe` validates downloaded media rather than trusting filenames or MIME types. The bot offers Fast, Balanced, and Smaller presets; quality (CRF) or maximum-size mode; resolution ceilings; AAC bitrate or mute; encoder speed; and video/document delivery. Output is checked for container, codecs, dimensions, duration, and byte limits before delivery. HDR, interlaced, non-square-pixel, and greater-than-stereo audio inputs are rejected. Subtitles and extra streams/metadata are omitted. Cloud Bot API is the default; an optional local Bot API transport is supported when configured with a private shared file volume.
 
-Per-video controls include fixed 24/30/60 fps and trim points, and the SQLite queue uses bounded round-robin claims with one active job per user. Safe queued jobs survive restart; interrupted encodes are marked interrupted, and an upload interrupted during restart is marked uncertain rather than blindly retried. Active jobs update one Telegram status message with their current phase and elapsed time. Explicit Telegram `retry_after` responses on progress-message requests and media delivery are retried at most twice, with each wait capped at 30 seconds; network failures and uncertain delivery outcomes are not replayed. Draft expiry and orphan cleanup run on startup and periodically. The implementation is still short of the full brief: it has no Telegram mock-server suite, general retry layer for every Bot API method, or operator-wide disk reservation/quota. Cancellation during upload can have an uncertain delivery outcome; a video already accepted by Telegram cannot be recalled. Do not deploy this as a public high-volume service without further hardening and end-to-end testing.
+Per-video controls include fixed 24/30/60 fps and trim points, and the SQLite queue uses bounded round-robin claims with one active job per user. Safe queued jobs survive restart; interrupted encodes are marked interrupted, and an upload interrupted during restart is marked uncertain rather than blindly retried. Active jobs update one Telegram status message with their current phase and elapsed time. Explicit Telegram `retry_after` responses on progress-message requests and media delivery are retried at most twice, with each wait capped at 30 seconds; network failures and uncertain delivery outcomes are not replayed. Draft expiry and orphan cleanup run on startup and periodically. The implementation is still short of the full brief: it has a mock Telegram Bot API integration suite, but not a general retry layer for every Bot API method or an operator-wide disk reservation/quota. Cancellation during upload can have an uncertain delivery outcome; a video already accepted by Telegram cannot be recalled. Do not deploy this as a public high-volume service without further hardening and end-to-end testing.
 
 ## Requirements and limits
 
@@ -73,13 +73,14 @@ Stop the bot before taking a consistent SQLite backup, or use SQLite's online ba
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-cargo test --test media_smoke -- --nocapture
-cargo build --release
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked
+cargo test --locked --test media_smoke -- --nocapture
+cargo test --locked --test telegram_api -- --nocapture
+cargo build --locked --release
 ```
 
-The `media_smoke` tests generate short fixtures with FFmpeg, exercise both target-size and quality encodes with trimming/frame-rate selection, and inspect the resulting files; they require FFmpeg with `libx264` and AAC. CI installs FFmpeg and runs these paths. The tests do not exercise a live Telegram account or remote Bot API.
+The `media_smoke` tests generate short fixtures with FFmpeg, exercise both target-size and quality encodes with trimming/frame-rate selection, and inspect the resulting files. The `telegram_api` integration suite also requires FFmpeg with `libx264` and AAC; it uses a local mock Bot API (no live Telegram account or credentials) to verify the confirmation-gated download/encode/multipart-upload flow, duplicate submissions, a foreign user's callback, and an expired file reference. CI installs FFmpeg and runs both integration suites.
 
 ## Configuration
 
