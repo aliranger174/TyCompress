@@ -147,8 +147,9 @@ impl Store {
         bytes: u64,
         probe_json: &str,
     ) -> Result<()> {
-        let result = sqlx::query("UPDATE drafts SET input_path = ?, input_bytes = ?, probe_json = ?, status = 'configuring', revision = revision + 1, updated_at = ? WHERE id = ? AND telegram_user_id = ? AND status = 'ingesting'")
-            .bind(path).bind(i64::try_from(bytes)?).bind(probe_json).bind(now()).bind(draft_id).bind(owner_id).execute(&self.pool).await?;
+        let now = now();
+        let result = sqlx::query("UPDATE drafts SET input_path = ?, input_bytes = ?, probe_json = ?, status = 'configuring', revision = revision + 1, updated_at = ? WHERE id = ? AND telegram_user_id = ? AND status = 'ingesting' AND expires_at > ?")
+            .bind(path).bind(i64::try_from(bytes)?).bind(probe_json).bind(now).bind(draft_id).bind(owner_id).bind(now).execute(&self.pool).await?;
         if result.rows_affected() != 1 {
             bail!("draft changed while ingestion was completing");
         }
@@ -292,8 +293,9 @@ impl Store {
 
     pub async fn queue_job(&self, draft: &Draft) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let update = sqlx::query("UPDATE drafts SET status = 'queued', revision = revision + 1, updated_at = ? WHERE id = ? AND telegram_user_id = ? AND status = 'configuring' AND revision = ? AND input_path IS NOT NULL AND probe_json IS NOT NULL")
-            .bind(now()).bind(&draft.id).bind(draft.owner_id).bind(draft.revision).execute(&mut *tx).await?;
+        let now = now();
+        let update = sqlx::query("UPDATE drafts SET status = 'queued', revision = revision + 1, updated_at = ? WHERE id = ? AND telegram_user_id = ? AND status = 'configuring' AND revision = ? AND input_path IS NOT NULL AND probe_json IS NOT NULL AND expires_at > ?")
+            .bind(now).bind(&draft.id).bind(draft.owner_id).bind(draft.revision).bind(now).execute(&mut *tx).await?;
         if update.rows_affected() != 1 {
             tx.rollback().await?;
             return Ok(false);
@@ -301,7 +303,7 @@ impl Store {
         let settings = serde_json::to_string(&draft.settings)?;
         let bytes = i64::try_from(draft.input_bytes.unwrap_or(0))?;
         sqlx::query("INSERT INTO jobs(id, telegram_user_id, state, settings_snapshot_json, input_bytes, created_at, updated_at) VALUES(?, ?, 'queued', ?, ?, ?, ?)")
-            .bind(&draft.id).bind(draft.owner_id).bind(settings).bind(bytes).bind(now()).bind(now()).execute(&mut *tx).await?;
+            .bind(&draft.id).bind(draft.owner_id).bind(settings).bind(bytes).bind(now).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -325,6 +327,15 @@ impl Store {
             .bind(draft_state).bind(error_code).bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
         sqlx::query("UPDATE jobs SET state = ?, error_code = ?, started_at = CASE WHEN ? = 'encoding' AND started_at IS NULL THEN ? ELSE started_at END, finished_at = CASE WHEN ? IN ('completed','cancelled','failed','interrupted','uncertain_delivery') THEN ? ELSE finished_at END, updated_at = ? WHERE id = ? AND telegram_user_id = ?")
             .bind(state).bind(error_code).bind(state).bind(now).bind(state).bind(now).bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+        if matches!(
+            state,
+            "completed" | "cancelled" | "failed" | "interrupted" | "uncertain_delivery"
+        ) {
+            sqlx::query("DELETE FROM queue_claims WHERE job_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -338,10 +349,17 @@ impl Store {
         file_id: Option<&str>,
         processing_ms: u64,
     ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let now = now();
         sqlx::query("UPDATE jobs SET output_bytes = ?, delivery_message_id = ?, delivery_file_id = ?, processing_ms = ?, state = 'completed', finished_at = ?, updated_at = ? WHERE id = ? AND telegram_user_id = ?")
-            .bind(i64::try_from(output_bytes)?).bind(message_id).bind(file_id).bind(i64::try_from(processing_ms)?).bind(now()).bind(now()).bind(id).bind(owner_id).execute(&self.pool).await?;
+            .bind(i64::try_from(output_bytes)?).bind(message_id).bind(file_id).bind(i64::try_from(processing_ms)?).bind(now).bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
         sqlx::query("UPDATE drafts SET status = 'completed', updated_at = ? WHERE id = ? AND telegram_user_id = ?")
-            .bind(now()).bind(id).bind(owner_id).execute(&self.pool).await?;
+            .bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM queue_claims WHERE job_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -466,26 +484,50 @@ impl Store {
     }
 
     pub async fn recover_after_restart(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         let now = now();
-        sqlx::query("UPDATE jobs SET state = CASE WHEN state = 'uploading' THEN 'uncertain_delivery' ELSE 'interrupted' END, error_code = 'process_restart', finished_at = ?, updated_at = ? WHERE state IN ('encoding','verifying','uploading')")
-            .bind(now).bind(now).execute(&self.pool).await?;
-        sqlx::query("UPDATE drafts SET status = CASE WHEN status = 'uploading' THEN 'interrupted' ELSE 'interrupted' END, last_error_code = 'process_restart', updated_at = ? WHERE status IN ('encoding','verifying','uploading','queued')")
-            .bind(now).execute(&self.pool).await?;
+        sqlx::query("UPDATE jobs SET state = CASE WHEN state = 'uploading' THEN 'uncertain_delivery' ELSE 'interrupted' END, error_code = CASE WHEN state = 'uploading' THEN 'process_restart_delivery_uncertain' ELSE 'process_restart' END, finished_at = ?, updated_at = ? WHERE state IN ('encoding','verifying','uploading')")
+            .bind(now).bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE drafts SET status = 'interrupted', last_error_code = CASE WHEN status = 'uploading' THEN 'process_restart_delivery_uncertain' ELSE 'process_restart' END, updated_at = ? WHERE status IN ('encoding','verifying','uploading')")
+            .bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE drafts SET status = 'interrupted', last_error_code = 'process_restart_ingestion', updated_at = ? WHERE status = 'ingesting'")
+            .bind(now).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM queue_claims")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    pub async fn expire_old(&self, now_epoch: i64) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM drafts WHERE expires_at < ? AND status IN ('completed','failed','cancelled','interrupted','expired')")
-            .bind(now_epoch).execute(&self.pool).await?;
+    pub async fn expire_old(&self, now_epoch: i64) -> Result<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
+        let expiring: Vec<String> = sqlx::query_scalar("SELECT id FROM drafts WHERE expires_at <= ? AND status IN ('configuring','awaiting_size','queued','completed','failed','cancelled','interrupted','expired') AND (status != 'queued' OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
+            .bind(now_epoch).fetch_all(&mut *tx).await?;
+        sqlx::query("UPDATE drafts SET status = 'expired', revision = revision + 1, last_error_code = 'draft_expired', updated_at = ? WHERE expires_at <= ? AND status IN ('configuring','awaiting_size','queued') AND (status != 'queued' OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
+            .bind(now_epoch).bind(now_epoch).execute(&mut *tx).await?;
+        sqlx::query("UPDATE jobs SET state = 'failed', error_code = 'draft_expired', finished_at = ?, updated_at = ? WHERE state = 'queued' AND id IN (SELECT id FROM drafts WHERE status = 'expired')")
+            .bind(now_epoch).bind(now_epoch).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM drafts WHERE expires_at <= ? AND status IN ('completed','failed','cancelled','interrupted','expired')")
+            .bind(now_epoch).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM callback_tokens WHERE expires_at < ?")
             .bind(now_epoch)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM processed_updates WHERE processed_at < ?")
             .bind(now_epoch.saturating_sub(7 * 24 * 3600))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(result.rows_affected())
+        sqlx::query("DELETE FROM user_action_tokens WHERE expires_at < ?")
+            .bind(now_epoch)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(expiring)
+    }
+
+    pub async fn live_work_ids(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT id FROM drafts WHERE input_path IS NOT NULL AND status IN ('configuring','awaiting_size','queued')")
+            .fetch_all(&self.pool).await?)
     }
 
     pub async fn queue_depth(&self) -> Result<i64> {
@@ -494,6 +536,51 @@ impl Store {
                 .fetch_one(&self.pool)
                 .await?,
         )
+    }
+
+    pub async fn claim_next_job(&self, max_claimed: usize) -> Result<Option<Draft>> {
+        if max_claimed == 0 {
+            bail!("queue claim limit must be positive");
+        }
+        let mut tx = self.pool.begin().await?;
+        let claimed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queue_claims")
+            .fetch_one(&mut *tx)
+            .await?;
+        if claimed >= i64::try_from(max_claimed)? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let last_user: Option<i64> =
+            sqlx::query_scalar("SELECT last_user_id FROM queue_state WHERE id = 1")
+                .fetch_one(&mut *tx)
+                .await?;
+        let row = sqlx::query("SELECT d.* FROM drafts d JOIN jobs j ON j.id = d.id WHERE d.status = 'queued' AND j.state = 'queued' AND NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = d.id) ORDER BY CASE WHEN ? IS NULL OR d.telegram_user_id > ? THEN 0 ELSE 1 END, d.telegram_user_id, j.created_at, d.source_message_id, j.id LIMIT 1")
+            .bind(last_user).bind(last_user).fetch_optional(&mut *tx).await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let draft = row_to_draft(row)?;
+        let claimed_at = now();
+        sqlx::query("INSERT INTO queue_claims(job_id, claimed_at) VALUES(?, ?)")
+            .bind(&draft.id)
+            .bind(claimed_at)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE queue_state SET last_user_id = ? WHERE id = 1")
+            .bind(draft.owner_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(draft))
+    }
+
+    pub async fn release_job_claim(&self, draft_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM queue_claims WHERE job_id = ?")
+            .bind(draft_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn mark_update_seen(&self, update_id: i32) -> Result<bool> {
@@ -532,4 +619,244 @@ pub fn now() -> i64 {
         .map_or(0, |value| {
             i64::try_from(value.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let path = directory.path().join("test.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let store = Store::open(&url).await.expect("open test database");
+        (directory, store)
+    }
+
+    async fn queued_draft(store: &Store, owner_id: i64, message_id: i32, expiry: i64) -> Draft {
+        let (draft, created) = store
+            .create_draft(
+                owner_id,
+                owner_id,
+                message_id,
+                &format!("file-{owner_id}-{message_id}"),
+                None,
+                "source.mp4",
+                expiry,
+            )
+            .await
+            .expect("create draft");
+        assert!(created);
+        store
+            .set_ingested(&draft.id, owner_id, "/work/source.bin", 100, "{}")
+            .await
+            .expect("mark draft ingested");
+        let draft = store
+            .get_draft(&draft.id, owner_id)
+            .await
+            .expect("load draft")
+            .expect("draft exists");
+        assert!(store.queue_job(&draft).await.expect("queue draft"));
+        store
+            .get_draft(&draft.id, owner_id)
+            .await
+            .expect("reload queued draft")
+            .expect("queued draft exists")
+    }
+
+    #[tokio::test]
+    async fn durable_queue_claims_are_round_robin_and_bounded() {
+        let (_directory, store) = store().await;
+        let first = queued_draft(&store, 11, 1, now() + 3600).await;
+        let _same_user_next = queued_draft(&store, 11, 2, now() + 3600).await;
+        let second_user = queued_draft(&store, 22, 3, now() + 3600).await;
+
+        let claim1 = store.claim_next_job(1).await.expect("claim first").unwrap();
+        assert_eq!(claim1.id, first.id);
+        assert!(store.claim_next_job(1).await.expect("claim cap").is_none());
+        store
+            .release_job_claim(&claim1.id)
+            .await
+            .expect("release first");
+
+        let claim2 = store
+            .claim_next_job(2)
+            .await
+            .expect("claim second")
+            .unwrap();
+        assert_eq!(claim2.id, second_user.id);
+        let claim3 = store.claim_next_job(2).await.expect("claim third").unwrap();
+        assert_eq!(claim3.owner_id, 11);
+    }
+
+    #[tokio::test]
+    async fn expired_drafts_cannot_finish_ingestion_or_enter_the_queue() {
+        let (_directory, store) = store().await;
+        let (draft, created) = store
+            .create_draft(11, 11, 1, "file-expired", None, "source.mp4", now() + 3600)
+            .await
+            .expect("create draft");
+        assert!(created);
+        store
+            .set_ingested(&draft.id, draft.owner_id, "/work/source.bin", 100, "{}")
+            .await
+            .expect("finish valid ingestion");
+        let ingested = store
+            .get_draft(&draft.id, draft.owner_id)
+            .await
+            .expect("load ingested draft")
+            .expect("draft exists");
+        sqlx::query("UPDATE drafts SET expires_at = ? WHERE id = ?")
+            .bind(now() - 1)
+            .bind(&draft.id)
+            .execute(&store.pool)
+            .await
+            .expect("move draft past deadline");
+        assert!(
+            !store
+                .queue_job(&ingested)
+                .await
+                .expect("reject stale confirmation")
+        );
+
+        let (expired, created) = store
+            .create_draft(
+                22,
+                22,
+                2,
+                "file-expired-ingest",
+                None,
+                "source.mp4",
+                now() - 1,
+            )
+            .await
+            .expect("create expired ingestion draft");
+        assert!(created);
+        assert!(
+            store
+                .set_ingested(&expired.id, expired.owner_id, "/work/source.bin", 100, "{}")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_unstarted_queue_and_marks_active_work_safely() {
+        let (_directory, store) = store().await;
+        let active = queued_draft(&store, 11, 1, now() + 3600).await;
+        let queued = queued_draft(&store, 22, 2, now() + 3600).await;
+        let uploading = queued_draft(&store, 33, 3, now() + 3600).await;
+        let (ingesting, created) = store
+            .create_draft(
+                44,
+                44,
+                4,
+                "file-ingesting",
+                None,
+                "upload.mp4",
+                now() + 3600,
+            )
+            .await
+            .expect("create ingesting draft");
+        assert!(created);
+        let active_claim = store
+            .claim_next_job(2)
+            .await
+            .expect("claim active")
+            .unwrap();
+        assert_eq!(active_claim.id, active.id);
+        store
+            .update_state(&active.id, active.owner_id, "encoding", None)
+            .await
+            .expect("mark active");
+        store
+            .update_state(&uploading.id, uploading.owner_id, "uploading", None)
+            .await
+            .expect("mark uploading");
+
+        store
+            .recover_after_restart()
+            .await
+            .expect("recover after restart");
+        assert_eq!(
+            store
+                .get_draft(&active.id, active.owner_id)
+                .await
+                .expect("load interrupted")
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        assert_eq!(
+            store
+                .get_draft(&queued.id, queued.owner_id)
+                .await
+                .expect("load queued")
+                .unwrap()
+                .status,
+            "queued"
+        );
+        assert_eq!(
+            store
+                .get_draft(&uploading.id, uploading.owner_id)
+                .await
+                .expect("load upload draft")
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT state FROM jobs WHERE id = ?")
+                .bind(&uploading.id)
+                .fetch_one(&store.pool)
+                .await
+                .expect("load uncertain job state"),
+            "uncertain_delivery"
+        );
+        assert_eq!(
+            store
+                .get_draft(&ingesting.id, ingesting.owner_id)
+                .await
+                .expect("load ingesting draft")
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        let next = store
+            .claim_next_job(1)
+            .await
+            .expect("reclaim queued job")
+            .unwrap();
+        assert_eq!(next.id, queued.id);
+    }
+
+    #[tokio::test]
+    async fn expiration_returns_cleanup_ids_but_skips_claimed_queue_entries() {
+        let (_directory, store) = store().await;
+        let expiry = now() + 3600;
+        let claimed = queued_draft(&store, 11, 1, expiry).await;
+        let expired = queued_draft(&store, 22, 2, expiry).await;
+        let claim = store.claim_next_job(1).await.expect("claim job").unwrap();
+        assert_eq!(claim.id, claimed.id);
+
+        let removed = store.expire_old(expiry + 1).await.expect("expire drafts");
+        assert!(removed.contains(&expired.id));
+        assert!(!removed.contains(&claimed.id));
+        assert_eq!(
+            store
+                .get_draft(&claimed.id, claimed.owner_id)
+                .await
+                .expect("load claimed draft")
+                .unwrap()
+                .status,
+            "queued"
+        );
+        assert!(
+            store
+                .get_draft(&expired.id, expired.owner_id)
+                .await
+                .expect("load expired draft")
+                .is_none()
+        );
+    }
 }
