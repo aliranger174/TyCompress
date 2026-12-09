@@ -1,0 +1,27 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: sqlite:///app/data/tycompress.sqlite?mode=rwc
+      WORK_DIR: /app/work
+      LOCK_FILE: /app/data/tycompress.lock
+      HEALTH_ADDR: 0.0.0.0:8080
+    volumes:
+      - ./data:/app/data
+      - ./work:/app/work
+    # Adjust UID/GID ownership of data/ and work/ for the non-root container user (10001).
+    user: "10001:10001"
+    init: true
+    stop_grace_period: 20s
+    mem_limit: 2g
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD", "sh", "-c", "wget -q -O /dev/null http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    # The health endpoint listens inside the container but is not exposed to the host by default.

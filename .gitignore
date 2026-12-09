@@ -1,0 +1,12 @@
+.env
+*.db
+*.db-shm
+*.db-wal
+/work
+/data
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+/target

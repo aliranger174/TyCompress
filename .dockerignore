@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+!.env.example
+/target
+/data
+/work
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
