@@ -33,7 +33,7 @@ impl AppError {
                 "I couldn't read that video format. Please send an MP4, MOV, MKV, WebM, or AVI video."
             }
             Self::InputTooLarge => {
-                "That video is over this bot's current download limit. The cloud Bot API currently allows downloads up to 20 MB; ask the operator about the configured limit."
+                "That video is over this bot's current input limit. Send a smaller file or ask the operator about the configured limit."
             }
             Self::InvalidMedia => {
                 "This file doesn't contain a valid supported video stream. Try another video."

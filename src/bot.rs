@@ -9,6 +9,7 @@ use teloxide::{
 use tracing::warn;
 
 use crate::{
+    config::TelegramApiMode,
     domain::{
         EncoderPreset, FrameRate, RateMode, Resolution, Settings, parse_byte_limit, parse_crf,
         parse_fixed_frame_rate, parse_trim_range, validate_trim,
@@ -16,7 +17,7 @@ use crate::{
     error::AppError,
     jobs::{self, AppState},
     media::{self, Probe},
-    storage::Draft,
+    storage::{Draft, DraftAdmission},
 };
 
 const ACTION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -93,27 +94,13 @@ async fn handle_message(bot: Bot, message: Message, state: AppState) -> Result<(
                 .await?;
             return Ok(());
         }
-        let user_count = state.store.count_user_active_drafts(owner_id).await?;
-        if user_count >= state.config.max_drafts_per_user as i64 {
-            bot.send_message(message.chat.id, format!("You already have {} active drafts or jobs. Finish or cancel one before sending another.", state.config.max_drafts_per_user)).await?;
-            return Ok(());
-        }
-        let global_count = state.store.count_global_active_drafts().await?;
-        if global_count >= state.config.max_queue as i64 {
-            bot.send_message(
-                message.chat.id,
-                "The queue is full right now. Please try again in a little while.",
-            )
-            .await?;
-            return Ok(());
-        }
         let file_name = sanitize_display_name(&file_name);
         let expires = crate::storage::now().saturating_add(
             i64::try_from(state.config.draft_retention.as_secs()).unwrap_or(i64::MAX),
         );
-        let (draft, created) = state
+        let admission = state
             .store
-            .create_draft(
+            .admit_draft(
                 owner_id,
                 chat_id,
                 message.id.0,
@@ -121,16 +108,25 @@ async fn handle_message(bot: Bot, message: Message, state: AppState) -> Result<(
                 Some(&unique_id),
                 &file_name,
                 expires,
+                state.config.max_drafts_per_user,
+                state.config.max_queue,
             )
             .await?;
-        if !created {
-            bot.send_message(
-                message.chat.id,
-                "I already have this submission. Use /status to find its draft.",
-            )
-            .await?;
-            return Ok(());
-        }
+        let draft = match admission {
+            DraftAdmission::Created(draft) => draft,
+            DraftAdmission::Duplicate(_) => {
+                bot.send_message(
+                    message.chat.id,
+                    "I already have this submission. Use /status to find its draft.",
+                )
+                .await?;
+                return Ok(());
+            }
+            DraftAdmission::AtCapacity => {
+                bot.send_message(message.chat.id, "You or the service already have the maximum number of active drafts and jobs. Finish or cancel one, then try again.").await?;
+                return Ok(());
+            }
+        };
         bot.send_message(message.chat.id, format!("Received {file_name} ({}). Checking it now; compression won't start until you confirm.", jobs::human_bytes(known_size))).await?;
         let bot_clone = bot.clone();
         let state_clone = state.clone();
@@ -204,7 +200,15 @@ async fn command(
             bot.send_message(message.chat.id, "Welcome to TyCompress. Send a video or video document and I'll inspect it first. Choose your settings, review the plan, then press Compress; nothing is encoded before you confirm. Try /help for supported inputs and limits.").await?;
         }
         "/help" => {
-            bot.send_message(message.chat.id, format!("Send an MP4, MOV, MKV, WebM, or AVI video up to {}. Quality mode uses H.264 CRF 23 by default; each draft can choose CRF 0–51, source timing or fixed 24/30/60 fps, and a start/end trim. Size mode treats the selected limit as a maximum and may retry a bounded number of two-pass encodes. CRF size and ETA are estimates, not guarantees. The bot uses H.264/AAC and MP4, omits subtitles and extra metadata, and rejects HDR and interlaced video. Video notes and animations aren't supported. This build uses Telegram's cloud Bot API, whose getFile download limit is 20 MB; larger files aren't supported.", jobs::human_bytes(state.config.max_input_bytes))).await?;
+            let transport = match state.config.telegram_api_mode {
+                TelegramApiMode::Cloud => {
+                    "Cloud Bot API limits are 20 MB per download and 50 MB per upload."
+                }
+                TelegramApiMode::Local => {
+                    "The local Bot API supports downloads without a size limit and uploads up to 2,000 MB."
+                }
+            };
+            bot.send_message(message.chat.id, format!("Send an MP4, MOV, MKV, WebM, or AVI video up to {}. Quality mode uses H.264 CRF 23 by default; each draft can choose CRF 0–51, source timing or fixed 24/30/60 fps, and a start/end trim. Size mode treats the selected limit as a maximum and may retry a bounded number of two-pass encodes. CRF size and ETA are estimates, not guarantees. The bot uses H.264/AAC and MP4, omits subtitles and extra metadata, and rejects HDR and interlaced video. Video notes and animations aren't supported. {transport} This bot's output cap is {}.", jobs::human_bytes(state.config.max_input_bytes), jobs::human_bytes(state.config.max_output_bytes))).await?;
         }
         "/settings" => settings_command(bot, message, state, owner_id, &args).await?,
         "/presets" => presets_command(bot, message, state, owner_id, &args).await?,
@@ -437,8 +441,7 @@ async fn privacy_command(
     owner_id: i64,
 ) -> Result<()> {
     let text = format!(
-        "Videos are processed on the operator's server with FFmpeg. Working media is removed after delivery, cancellation, or final failure; temporary failed-delivery files are retained only during the configured retry window ({} minutes). Draft and job records expire after {} hours. Your defaults and up to five named presets are saved in SQLite until you delete them. Telegram may retain copies you sent or received; deleting the bot's working copy doesn't delete Telegram's copies. Ordinary bot chats are not end-to-end encrypted.",
-        state.config.result_retention.as_secs() / 60,
+        "Videos are processed on the operator's server with FFmpeg. Working media is removed after delivery, cancellation, or failure. Draft and job records expire after {} hours. Your defaults and up to five named presets are saved in SQLite until you delete them. Telegram may retain copies you sent or received; deleting the bot's working copy doesn't delete Telegram's copies. Ordinary bot chats are not end-to-end encrypted.",
         state.config.draft_retention.as_secs() / 3600
     );
     let token = state
@@ -824,15 +827,25 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                     | "uploading"
             );
             if can_cancel {
-                state.cancel(&draft.id);
-                if matches!(draft.status.as_str(), "configuring" | "awaiting_size") {
-                    state
-                        .store
-                        .update_state(&draft.id, owner, "cancelled", Some("user_cancelled"))
-                        .await?;
+                if draft.status == "queued"
+                    && state.store.cancel_queued_job(&draft.id, owner).await?
+                {
+                    state.notify_queue();
                     let _ = tokio::fs::remove_dir_all(state.config.work_dir.join(&draft.id)).await;
+                    bot.send_message(message.chat.id, "Cancelled before processing started.")
+                        .await?;
+                } else {
+                    state.cancel(&draft.id);
+                    if matches!(draft.status.as_str(), "configuring" | "awaiting_size") {
+                        state
+                            .store
+                            .update_state(&draft.id, owner, "cancelled", Some("user_cancelled"))
+                            .await?;
+                        let _ =
+                            tokio::fs::remove_dir_all(state.config.work_dir.join(&draft.id)).await;
+                    }
+                    bot.send_message(message.chat.id, "Cancellation requested. If a Telegram upload had already completed, the delivered video can't be recalled.").await?;
                 }
-                bot.send_message(message.chat.id, "Cancellation requested. If a Telegram upload had already completed, the delivered video can't be recalled.").await?;
             } else {
                 bot.send_message(
                     message.chat.id,
@@ -873,32 +886,15 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                         .min(state.config.telegram_upload_limit_bytes),
                 )
                 .map_err(anyhow::Error::msg)?;
-            if state.store.count_global_active_drafts().await? > state.config.max_queue as i64 {
-                bot.send_message(
-                    message.chat.id,
-                    "The queue is full. Please try again later.",
-                )
-                .await?;
-                return Ok(());
-            }
-            let queued = state.store.queue_job(&latest).await?;
-            if !queued {
-                bot.send_message(message.chat.id, "This draft was already changed or confirmed. Use /status for the current state.").await?;
-                return Ok(());
-            }
-            let latest = state
+            let queued = state
                 .store
-                .get_draft(&latest.id, owner)
-                .await?
-                .unwrap_or(latest);
-            // Keep confirmed settings immutable; token data is not accepted after this transition.
-            let bot_clone = bot.clone();
-            let state_clone = state.clone();
-            let cancel_id = latest.id.clone();
-            let _ = state.cancellation_receiver(&cancel_id);
-            tokio::spawn(async move {
-                jobs::process_confirmed(bot_clone, state_clone, latest).await;
-            });
+                .queue_job(&latest, state.config.max_queue)
+                .await?;
+            if !queued {
+                bot.send_message(message.chat.id, "The queue is full or this settings view has changed. Use /status for the current state, or try again when a slot opens.").await?;
+                return Ok(());
+            }
+            state.notify_queue();
             bot.send_message(
                 message.chat.id,
                 "Confirmed and queued. Use /status to check progress or /cancel to stop it.",

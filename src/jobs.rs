@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -14,15 +14,16 @@ use teloxide::{
 };
 use tokio::{
     fs::{self, OpenOptions},
-    io::AsyncWriteExt,
-    sync::{Semaphore, watch},
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{Notify, Semaphore, watch},
+    task::JoinSet,
     time::timeout,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    config::Config,
+    config::{Config, TelegramApiMode},
     domain::{RateMode, Resolution, Settings},
     error::AppError,
     media::{self, Probe},
@@ -36,19 +37,35 @@ pub struct AppState {
     pub store: Store,
     pub ingest_slots: Arc<Semaphore>,
     pub encode_slots: Arc<Semaphore>,
+    pub upload_slots: Arc<Semaphore>,
     pub cancellations: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    queue_changed: Arc<Notify>,
+    queue_shutdown: watch::Sender<bool>,
 }
 
 impl AppState {
     pub fn new(config: Config, store: Store, bot_username: String) -> Self {
+        let (queue_shutdown, _) = watch::channel(false);
         Self {
             ingest_slots: Arc::new(Semaphore::new(config.ingest_concurrency)),
             encode_slots: Arc::new(Semaphore::new(config.encode_concurrency)),
+            upload_slots: Arc::new(Semaphore::new(config.upload_concurrency)),
             config: Arc::new(config),
             bot_username: Arc::new(bot_username),
             store,
             cancellations: Arc::new(Mutex::new(HashMap::new())),
+            queue_changed: Arc::new(Notify::new()),
+            queue_shutdown,
         }
+    }
+
+    pub fn notify_queue(&self) {
+        self.queue_changed.notify_one();
+    }
+
+    pub fn stop_queue(&self) {
+        let _ = self.queue_shutdown.send(true);
+        self.queue_changed.notify_waiters();
     }
 
     pub fn cancellation_receiver(&self, id: &str) -> watch::Receiver<bool> {
@@ -88,6 +105,127 @@ impl AppState {
             let _ = sender.send(true);
         }
     }
+}
+
+pub async fn run_queue_dispatcher(bot: Bot, state: AppState) -> Result<()> {
+    let mut shutdown = state.queue_shutdown.subscribe();
+    let mut workers = JoinSet::new();
+    let mut worker_jobs = HashMap::<tokio::task::Id, (String, i64, i64)>::new();
+    let max_claimed = state
+        .config
+        .encode_concurrency
+        .checked_add(state.config.upload_concurrency)
+        .context("combined encode and upload concurrency overflows")?;
+    let mut maintenance = tokio::time::interval(Duration::from_secs(30));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        while workers.len() < max_claimed {
+            let draft = match state.store.claim_next_job(max_claimed).await {
+                Ok(Some(draft)) => draft,
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(%error, "could not claim queued job");
+                    break;
+                }
+            };
+            let cancel = state.cancellation_receiver(&draft.id);
+            if !state
+                .store
+                .start_queued_job(&draft.id, draft.owner_id)
+                .await?
+            {
+                state.store.release_job_claim(&draft.id).await?;
+                state.finish(&draft.id);
+                continue;
+            }
+            let worker_bot = bot.clone();
+            let worker_state = state.clone();
+            let job_id = draft.id.clone();
+            let owner_id = draft.owner_id;
+            let chat_id = draft.chat_id;
+            let task_id = workers
+                .spawn(async move {
+                    process_confirmed(worker_bot, worker_state, draft, cancel).await;
+                })
+                .id();
+            worker_jobs.insert(task_id, (job_id, owner_id, chat_id));
+        }
+
+        tokio::select! {
+            _ = state.queue_changed.notified() => {}
+            joined = workers.join_next_with_id(), if !workers.is_empty() => {
+                match joined {
+                    Some(Ok((task_id, _))) => { worker_jobs.remove(&task_id); }
+                    Some(Err(error)) => {
+                        let task_id = error.id();
+                        warn!(%error, "job worker task panicked");
+                        if let Some((job_id, owner_id, chat_id)) = worker_jobs.remove(&task_id) {
+                            let recovered_state = match state.store.recover_worker_panic(&job_id, owner_id).await {
+                                Ok(value) => value,
+                                Err(store_error) => {
+                                    warn!(draft_id = %job_id, %store_error, "could not persist recovery after worker panic");
+                                    None
+                                }
+                            };
+                            if let Err(cleanup_error) = fs::remove_dir_all(job_dir(&state.config.work_dir, &job_id)).await {
+                                if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                                    warn!(draft_id = %job_id, %cleanup_error, "could not remove files after worker panic");
+                                }
+                            }
+                            state.finish(&job_id);
+                            let message = match recovered_state.as_deref() {
+                                Some("completed") => "The job finished and Telegram accepted the video. Its working files were cleaned up.",
+                                Some("uncertain_delivery") => "The job stopped during upload. Telegram may already have received the video, so check this chat before retrying. Its working files were cleaned up.",
+                                Some("cancelled") => "The job was cancelled and its working files were removed.",
+                                _ => "This job stopped unexpectedly. Its working files were removed; please send the video again to retry.",
+                            };
+                            let _ = bot.send_message(ChatId(chat_id), message).await;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            _ = maintenance.tick() => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .min(i64::MAX as u64) as i64;
+                match state.store.expire_old(now).await {
+                    Ok(expired) => {
+                        for id in expired {
+                            if Uuid::parse_str(&id).is_ok() {
+                                if let Err(error) = fs::remove_dir_all(job_dir(&state.config.work_dir, &id)).await {
+                                    if error.kind() != std::io::ErrorKind::NotFound {
+                                        warn!(draft_id = %id, %error, "could not remove expired job files");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => warn!(%error, "could not expire old drafts and callback tokens"),
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    state.cancel_all();
+    while let Some(joined) = workers.join_next().await {
+        if let Err(error) = joined {
+            warn!(%error, "job worker task failed during shutdown");
+        }
+    }
+    Ok(())
 }
 
 pub async fn ingest(bot: Bot, state: AppState, draft: Draft) {
@@ -152,7 +290,7 @@ pub async fn ingest(bot: Bot, state: AppState, draft: Draft) {
                 },
                 |known| known.user_message().to_owned(),
             );
-            warn!(draft_id = %draft.id, error = %error, "media ingestion failed");
+            warn!(draft_id = %draft.id, error = %redact_token(&format!("{error:#}"), &state.config.bot_token), "media ingestion failed");
             fail_ingest(&bot, &state, &draft, &message).await;
         }
     }
@@ -174,42 +312,89 @@ async fn ingest_inner(bot: &Bot, state: &AppState, draft: &Draft) -> Result<(Pat
         .get_file(FileId(draft.file_id.clone()))
         .await
         .context("Telegram getFile failed")?;
-    let mut stream = bot.download_file_stream(&file.path);
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&input)
         .await
         .context("could not create private input file")?;
-    let mut received = 0_u64;
-    loop {
-        let item = tokio::select! {
-            item = stream.next() => item,
-            changed = cancel.changed() => {
-                if changed.is_ok() && *cancel.borrow() { bail!(AppError::Cancelled); }
-                continue;
+    let received = match state.config.telegram_api_mode {
+        TelegramApiMode::Local => {
+            let root = state
+                .config
+                .telegram_local_file_root
+                .as_deref()
+                .context("local Bot API file root is not configured")?;
+            let source = crate::local_api::open_file_beneath_root(root, Path::new(&file.path))?;
+            let mut source = fs::File::from_std(source);
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut received = 0_u64;
+            loop {
+                let count = tokio::select! {
+                    result = source.read(&mut buffer) => result.context("could not read local Bot API file")?,
+                    changed = cancel.changed() => {
+                        if changed.is_ok() && *cancel.borrow() { bail!(AppError::Cancelled); }
+                        continue;
+                    }
+                };
+                if count == 0 {
+                    break;
+                }
+                if *cancel.borrow() {
+                    bail!(AppError::Cancelled);
+                }
+                received = received
+                    .checked_add(count as u64)
+                    .ok_or(AppError::InputTooLarge)?;
+                if received > state.config.max_input_bytes
+                    || received > state.config.telegram_download_limit_bytes
+                {
+                    bail!(AppError::InputTooLarge);
+                }
+                output
+                    .write_all(&buffer[..count])
+                    .await
+                    .context("could not copy local Bot API file into private job storage")?;
             }
-        };
-        let Some(chunk) = item else {
-            break;
-        };
-        if *cancel.borrow() {
-            bail!(AppError::Cancelled);
+            received
         }
-        let chunk = chunk.context("Telegram download stream failed")?;
-        received = received
-            .checked_add(chunk.len() as u64)
-            .ok_or(AppError::InputTooLarge)?;
-        if received > state.config.max_input_bytes
-            || received > state.config.telegram_download_limit_bytes
-        {
-            bail!(AppError::InputTooLarge);
+        TelegramApiMode::Cloud => {
+            if Path::new(&file.path).is_absolute() {
+                bail!("cloud Bot API returned an unexpected local file path");
+            }
+            let mut stream = bot.download_file_stream(&file.path);
+            let mut received = 0_u64;
+            loop {
+                let item = tokio::select! {
+                    item = stream.next() => item,
+                    changed = cancel.changed() => {
+                        if changed.is_ok() && *cancel.borrow() { bail!(AppError::Cancelled); }
+                        continue;
+                    }
+                };
+                let Some(chunk) = item else {
+                    break;
+                };
+                if *cancel.borrow() {
+                    bail!(AppError::Cancelled);
+                }
+                let chunk = chunk.context("Telegram download stream failed")?;
+                received = received
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(AppError::InputTooLarge)?;
+                if received > state.config.max_input_bytes
+                    || received > state.config.telegram_download_limit_bytes
+                {
+                    bail!(AppError::InputTooLarge);
+                }
+                output
+                    .write_all(&chunk)
+                    .await
+                    .context("could not write private input")?;
+            }
+            received
         }
-        output
-            .write_all(&chunk)
-            .await
-            .context("could not write private input")?;
-    }
+    };
     output.flush().await?;
     drop(output);
     if received == 0 {
@@ -232,7 +417,12 @@ async fn fail_ingest(bot: &Bot, state: &AppState, draft: &Draft, message: &str) 
     state.finish(&draft.id);
 }
 
-pub async fn process_confirmed(bot: Bot, state: AppState, draft: Draft) {
+pub async fn process_confirmed(
+    bot: Bot,
+    state: AppState,
+    draft: Draft,
+    mut cancel: watch::Receiver<bool>,
+) {
     let started = Instant::now();
     let input = draft.input_path.as_ref().map(PathBuf::from);
     let directory = job_dir(&state.config.work_dir, &draft.id);
@@ -268,7 +458,6 @@ pub async fn process_confirmed(bot: Bot, state: AppState, draft: Draft) {
             return;
         }
     };
-    let mut cancel = state.cancellation_receiver(&draft.id);
     let result = process_inner(
         &bot,
         &state,
@@ -283,8 +472,11 @@ pub async fn process_confirmed(bot: Bot, state: AppState, draft: Draft) {
     if let Err(error) = result {
         let known = error.downcast_ref::<AppError>();
         let is_cancelled = known.is_some_and(|value| matches!(value, AppError::Cancelled));
-        let uncertain_upload = error.to_string().contains("upload_cancelled_uncertain");
-        let user_message = if uncertain_upload {
+        let delivery_state_uncertain = error.to_string().contains("upload_cancelled_uncertain")
+            || error.to_string().contains("delivery_recording_uncertain");
+        let user_message = if error.to_string().contains("delivery_recording_uncertain") {
+            "Telegram accepted the video, but I couldn't save its delivery record. Check this chat before retrying; the job may not appear as completed in /status.".to_owned()
+        } else if error.to_string().contains("upload_cancelled_uncertain") {
             "Cancellation arrived during upload. Telegram may already have received the video; check the chat before retrying.".to_owned()
         } else {
             known.map_or_else(|| {
@@ -294,14 +486,16 @@ pub async fn process_confirmed(bot: Bot, state: AppState, draft: Draft) {
             } else { AppError::EncodeFailed.user_message().to_owned() }
         }, |value| value.user_message().to_owned())
         };
-        let next = if uncertain_upload {
+        let next = if delivery_state_uncertain {
             "uncertain_delivery"
         } else if is_cancelled {
             "cancelled"
         } else {
             "failed"
         };
-        let code = if uncertain_upload {
+        let code = if error.to_string().contains("delivery_recording_uncertain") {
+            "telegram_delivery_record_uncertain"
+        } else if error.to_string().contains("upload_cancelled_uncertain") {
             "telegram_upload_cancelled_uncertain"
         } else if is_cancelled {
             "cancelled"
@@ -313,7 +507,7 @@ pub async fn process_confirmed(bot: Bot, state: AppState, draft: Draft) {
             .update_state(&draft.id, draft.owner_id, next, Some(code))
             .await;
         let _ = bot.send_message(ChatId(draft.chat_id), user_message).await;
-        warn!(draft_id = %draft.id, error = %error, "job did not complete");
+        warn!(draft_id = %draft.id, error = %redact_token(&format!("{error:#}"), &state.config.bot_token), "job did not complete");
     }
     let _ = fs::remove_dir_all(&directory).await;
     state.finish(&draft.id);
@@ -330,7 +524,7 @@ async fn process_inner(
     cancel: &mut watch::Receiver<bool>,
     started: Instant,
 ) -> Result<()> {
-    let _slot = tokio::select! {
+    let encode_slot = tokio::select! {
         permit = timeout(Duration::from_secs(600), state.encode_slots.acquire()) => permit.context("encoding queue wait timed out")??,
         _ = cancel.changed() => bail!(AppError::Cancelled),
     };
@@ -361,6 +555,14 @@ async fn process_inner(
         .update_state(&draft.id, draft.owner_id, "verifying", None)
         .await?;
     let bytes = media::verify_output(&state.config, output, probe, &draft.settings).await?;
+    if *cancel.borrow() {
+        bail!(AppError::Cancelled);
+    }
+    drop(encode_slot);
+    let _upload_slot = tokio::select! {
+        permit = timeout(Duration::from_secs(600), state.upload_slots.acquire()) => permit.context("upload queue wait timed out")??,
+        _ = cancel.changed() => bail!(AppError::Cancelled),
+    };
     if *cancel.borrow() {
         bail!(AppError::Cancelled);
     }
@@ -432,7 +634,7 @@ async fn process_inner(
             bail!("Telegram upload timed out; delivery may have succeeded");
         }
     };
-    state
+    if let Err(error) = state
         .store
         .record_delivery(
             &draft.id,
@@ -442,7 +644,28 @@ async fn process_inner(
             None,
             started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         )
-        .await?;
+        .await
+    {
+        match state.store.job_state(&draft.id, draft.owner_id).await {
+            Ok(Some(current)) if current == "completed" => {
+                info!(draft_id = %draft.id, input_bytes = source_bytes, output_bytes = bytes, "Telegram accepted and the delivery record is complete");
+                return Ok(());
+            }
+            _ => {
+                let _ = state
+                    .store
+                    .update_state(
+                        &draft.id,
+                        draft.owner_id,
+                        "uncertain_delivery",
+                        Some("telegram_delivery_record_uncertain"),
+                    )
+                    .await;
+                warn!(draft_id = %draft.id, error = %error, "Telegram accepted the output but its delivery record could not be saved");
+                bail!("delivery_recording_uncertain");
+            }
+        }
+    }
     info!(draft_id = %draft.id, input_bytes = source_bytes, output_bytes = bytes, "verified output delivered");
     Ok(())
 }
@@ -528,6 +751,14 @@ pub fn cleanup_orphan_directories(work_dir: &Path, live_ids: &[String]) -> Resul
         }
     }
     Ok(removed)
+}
+
+fn redact_token(error: &str, token: &str) -> String {
+    if token.is_empty() {
+        error.to_owned()
+    } else {
+        error.replace(token, "[REDACTED]")
+    }
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use tracing_subscriber::EnvFilter;
 
 use tycompress::{
     bot,
-    config::Config,
+    config::{Config, TelegramApiMode},
     jobs::{self, AppState},
     media,
     storage::Store,
@@ -27,12 +27,35 @@ async fn main() -> Result<()> {
     let config = Config::from_env()?;
     prepare_paths(&config)?;
     let _single_instance = acquire_lock(&config.lock_file)?;
+    if config.telegram_api_mode == TelegramApiMode::Local {
+        let root = config
+            .telegram_local_file_root
+            .as_deref()
+            .context("TELEGRAM_LOCAL_FILE_ROOT is required in local API mode")?;
+        tycompress::local_api::validate_file_root(root)?;
+    }
     jobs::verify_work_dir(&config.work_dir).await?;
     media::check_capabilities(&config).await.context("required FFmpeg capabilities are unavailable; install FFmpeg with libx264, AAC, MP4 muxer, scale filter, and ffprobe")?;
 
     let store = Store::open(&config.database_url).await?;
     store.recover_after_restart().await?;
-    let orphan_count = jobs::cleanup_orphan_directories(&config.work_dir, &[])?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    let expired = store.expire_old(now).await?;
+    for id in expired {
+        if uuid::Uuid::parse_str(&id).is_ok() {
+            if let Err(error) = tokio::fs::remove_dir_all(config.work_dir.join(&id)).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    warn!(draft_id = %id, %error, "could not remove expired job files at startup");
+                }
+            }
+        }
+    }
+    let live_work_ids = store.live_work_ids().await?;
+    let orphan_count = jobs::cleanup_orphan_directories(&config.work_dir, &live_work_ids)?;
     if orphan_count > 0 {
         info!(
             orphan_count,
@@ -40,13 +63,15 @@ async fn main() -> Result<()> {
         );
     }
 
-    let bot = Bot::new(config.bot_token.clone());
+    let bot = Bot::new(config.bot_token.clone()).set_api_url(config.telegram_api_url.clone());
     let me = bot
         .get_me()
         .await
-        .context("Telegram authentication/connectivity check failed")?;
+        .map_err(|_| anyhow::anyhow!("Telegram authentication/connectivity check failed"))?;
     let username = me.user.username.clone().unwrap_or_else(|| "bot".into());
-    bot::register_commands(&bot).await?;
+    bot::register_commands(&bot)
+        .await
+        .map_err(|_| anyhow::anyhow!("Telegram could not register bot commands"))?;
     let state = AppState::new(config.clone(), store, username.clone());
 
     let health_listener = TcpListener::bind(&config.health_addr)
@@ -60,18 +85,34 @@ async fn main() -> Result<()> {
     });
 
     info!(bot = %username, "TyCompress ready; polling Telegram updates");
-    let mut dispatcher = Dispatcher::builder(bot, bot::schema())
+    let mut dispatcher = Dispatcher::builder(bot.clone(), bot::schema())
         .dependencies(dptree::deps![state.clone()])
         .build();
     let dispatcher = dispatcher.dispatch();
     tokio::pin!(dispatcher);
+    let mut queue_dispatcher = tokio::spawn(jobs::run_queue_dispatcher(bot.clone(), state.clone()));
     tokio::select! {
-        _ = &mut dispatcher => { info!("Telegram dispatcher stopped"); }
+        _ = &mut dispatcher => info!("Telegram dispatcher stopped"),
+        result = &mut queue_dispatcher => {
+            match result {
+                Ok(Ok(())) => warn!("job dispatcher stopped unexpectedly"),
+                Ok(Err(error)) => warn!(%error, "job dispatcher stopped with an error"),
+                Err(error) => warn!(%error, "job dispatcher task failed"),
+            }
+        }
         _ = shutdown_signal() => {
             info!("shutdown signal received; stopping new polling and signalling workers to cancel");
-            state.cancel_all();
-            tokio::time::sleep(Duration::from_secs(5)).await;
         }
+    }
+    state.stop_queue();
+    state.cancel_all();
+    if tokio::time::timeout(Duration::from_secs(10), &mut queue_dispatcher)
+        .await
+        .is_err()
+    {
+        warn!("job workers exceeded shutdown grace period; terminating remaining workers");
+        queue_dispatcher.abort();
+        let _ = queue_dispatcher.await;
     }
     Ok(())
 }

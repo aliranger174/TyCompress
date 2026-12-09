@@ -12,8 +12,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./work:/app/work
-    # Adjust UID/GID ownership of data/ and work/ for the non-root container user (10001).
-    user: "10001:10001"
+    # UID 101 also lets the optional local Bot API profile read its shared file volume safely.
+    user: "101:101"
     init: true
     stop_grace_period: 20s
     mem_limit: 2g

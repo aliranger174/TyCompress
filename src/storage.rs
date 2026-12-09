@@ -46,6 +46,12 @@ pub struct Preset {
     pub settings: Settings,
 }
 
+pub enum DraftAdmission {
+    Created(Draft),
+    Duplicate(Draft),
+    AtCapacity,
+}
+
 impl Store {
     pub async fn open(database_url: &str) -> Result<Self> {
         let options = SqliteConnectOptions::from_str(database_url)
@@ -122,6 +128,63 @@ impl Store {
             .await?
             .context("draft was not available after insert")?;
         Ok((draft, was_created))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_draft(
+        &self,
+        owner_id: i64,
+        chat_id: i64,
+        source_message_id: i32,
+        file_id: &str,
+        file_unique_id: Option<&str>,
+        name: &str,
+        expires_at: i64,
+        max_user_active: usize,
+        max_global_active: usize,
+    ) -> Result<DraftAdmission> {
+        if max_user_active == 0 || max_global_active == 0 {
+            bail!("draft admission limits must be positive");
+        }
+        self.ensure_user(owner_id).await?;
+        let defaults = self.default_settings(owner_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT * FROM drafts WHERE telegram_user_id = ? AND source_message_id = ?",
+        )
+        .bind(owner_id)
+        .bind(source_message_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing {
+            let draft = row_to_draft(row)?;
+            tx.commit().await?;
+            return Ok(DraftAdmission::Duplicate(draft));
+        }
+
+        let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drafts WHERE telegram_user_id = ? AND status IN ('ingesting','configuring','awaiting_size','queued','encoding','verifying','uploading')")
+            .bind(owner_id).fetch_one(&mut *tx).await?;
+        let global_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drafts WHERE status IN ('ingesting','configuring','awaiting_size','queued','encoding','verifying','uploading')")
+            .fetch_one(&mut *tx).await?;
+        if user_count >= i64::try_from(max_user_active)?
+            || global_count >= i64::try_from(max_global_active)?
+        {
+            tx.rollback().await?;
+            return Ok(DraftAdmission::AtCapacity);
+        }
+
+        let id = Uuid::new_v4().simple().to_string();
+        let settings_json = serde_json::to_string(&defaults)?;
+        let created_at = now();
+        sqlx::query("INSERT INTO drafts(id, telegram_user_id, chat_id, source_message_id, telegram_file_id, telegram_file_unique_id, display_name, settings_json, status, created_at, updated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'ingesting', ?, ?, ?)")
+            .bind(&id).bind(owner_id).bind(chat_id).bind(source_message_id).bind(file_id).bind(file_unique_id).bind(name).bind(settings_json).bind(created_at).bind(created_at).bind(expires_at).execute(&mut *tx).await?;
+        let row = sqlx::query("SELECT * FROM drafts WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let draft = row_to_draft(row)?;
+        tx.commit().await?;
+        Ok(DraftAdmission::Created(draft))
     }
 
     async fn get_draft_for_submission(
@@ -291,9 +354,19 @@ impl Store {
         Ok(Some(CallbackAction { draft, action }))
     }
 
-    pub async fn queue_job(&self, draft: &Draft) -> Result<bool> {
+    pub async fn queue_job(&self, draft: &Draft, max_queue: usize) -> Result<bool> {
+        if max_queue == 0 {
+            bail!("queue capacity must be positive");
+        }
         let mut tx = self.pool.begin().await?;
         let now = now();
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE state = 'queued'")
+            .fetch_one(&mut *tx)
+            .await?;
+        if queued >= i64::try_from(max_queue)? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let update = sqlx::query("UPDATE drafts SET status = 'queued', revision = revision + 1, updated_at = ? WHERE id = ? AND telegram_user_id = ? AND status = 'configuring' AND revision = ? AND input_path IS NOT NULL AND probe_json IS NOT NULL AND expires_at > ?")
             .bind(now).bind(&draft.id).bind(draft.owner_id).bind(draft.revision).bind(now).execute(&mut *tx).await?;
         if update.rows_affected() != 1 {
@@ -304,6 +377,48 @@ impl Store {
         let bytes = i64::try_from(draft.input_bytes.unwrap_or(0))?;
         sqlx::query("INSERT INTO jobs(id, telegram_user_id, state, settings_snapshot_json, input_bytes, created_at, updated_at) VALUES(?, ?, 'queued', ?, ?, ?, ?)")
             .bind(&draft.id).bind(draft.owner_id).bind(settings).bind(bytes).bind(now).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn cancel_queued_job(&self, id: &str, owner_id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let now = now();
+        let changed = sqlx::query("UPDATE drafts SET status = 'cancelled', last_error_code = 'user_cancelled', updated_at = ? WHERE id = ? AND telegram_user_id = ? AND status = 'queued'")
+            .bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let job = sqlx::query("UPDATE jobs SET state = 'cancelled', error_code = 'user_cancelled', finished_at = ?, updated_at = ? WHERE id = ? AND telegram_user_id = ? AND state = 'queued'")
+            .bind(now).bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+        if job.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM queue_claims WHERE job_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn start_queued_job(&self, id: &str, owner_id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let now = now();
+        let changed = sqlx::query("UPDATE drafts SET status = 'encoding', updated_at = ? WHERE id = ? AND telegram_user_id = ? AND status = 'queued' AND expires_at > ?")
+            .bind(now).bind(id).bind(owner_id).bind(now).execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let job = sqlx::query("UPDATE jobs SET state = 'encoding', started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND telegram_user_id = ? AND state = 'queued'")
+            .bind(now).bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+        if job.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -361,6 +476,16 @@ impl Store {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn job_state(&self, id: &str, owner_id: i64) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT state FROM jobs WHERE id = ? AND telegram_user_id = ?")
+                .bind(id)
+                .bind(owner_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn active_drafts(&self, owner_id: i64, max: i64) -> Result<Vec<Draft>> {
@@ -499,11 +624,51 @@ impl Store {
         Ok(())
     }
 
+    pub async fn recover_worker_panic(&self, id: &str, owner_id: i64) -> Result<Option<String>> {
+        let mut tx = self.pool.begin().await?;
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT state FROM jobs WHERE id = ? AND telegram_user_id = ?")
+                .bind(id)
+                .bind(owner_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(previous) = previous else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let now = now();
+        let final_state = match previous.as_str() {
+            "uploading" => {
+                sqlx::query("UPDATE jobs SET state = 'uncertain_delivery', error_code = 'worker_panicked_during_upload', finished_at = ?, updated_at = ? WHERE id = ? AND telegram_user_id = ?")
+                    .bind(now).bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE drafts SET status = 'interrupted', last_error_code = 'worker_panicked_during_upload', updated_at = ? WHERE id = ? AND telegram_user_id = ?")
+                    .bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+                "uncertain_delivery"
+            }
+            "completed" | "cancelled" | "failed" | "interrupted" | "uncertain_delivery" => {
+                previous.as_str()
+            }
+            _ => {
+                sqlx::query("UPDATE jobs SET state = 'interrupted', error_code = 'worker_panicked', finished_at = ?, updated_at = ? WHERE id = ? AND telegram_user_id = ?")
+                    .bind(now).bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE drafts SET status = 'interrupted', last_error_code = 'worker_panicked', updated_at = ? WHERE id = ? AND telegram_user_id = ?")
+                    .bind(now).bind(id).bind(owner_id).execute(&mut *tx).await?;
+                "interrupted"
+            }
+        };
+        sqlx::query("DELETE FROM queue_claims WHERE job_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(final_state.to_owned()))
+    }
+
     pub async fn expire_old(&self, now_epoch: i64) -> Result<Vec<String>> {
         let mut tx = self.pool.begin().await?;
-        let expiring: Vec<String> = sqlx::query_scalar("SELECT id FROM drafts WHERE expires_at <= ? AND status IN ('configuring','awaiting_size','queued','completed','failed','cancelled','interrupted','expired') AND (status != 'queued' OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
+        let expiring: Vec<String> = sqlx::query_scalar("SELECT id FROM drafts WHERE expires_at <= ? AND status IN ('ingesting','configuring','awaiting_size','queued','completed','failed','cancelled','interrupted','expired') AND (status NOT IN ('queued','ingesting') OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
             .bind(now_epoch).fetch_all(&mut *tx).await?;
-        sqlx::query("UPDATE drafts SET status = 'expired', revision = revision + 1, last_error_code = 'draft_expired', updated_at = ? WHERE expires_at <= ? AND status IN ('configuring','awaiting_size','queued') AND (status != 'queued' OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
+        sqlx::query("UPDATE drafts SET status = 'expired', revision = revision + 1, last_error_code = 'draft_expired', updated_at = ? WHERE expires_at <= ? AND status IN ('ingesting','configuring','awaiting_size','queued') AND (status NOT IN ('queued','ingesting') OR NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = drafts.id))")
             .bind(now_epoch).bind(now_epoch).execute(&mut *tx).await?;
         sqlx::query("UPDATE jobs SET state = 'failed', error_code = 'draft_expired', finished_at = ?, updated_at = ? WHERE state = 'queued' AND id IN (SELECT id FROM drafts WHERE status = 'expired')")
             .bind(now_epoch).bind(now_epoch).execute(&mut *tx).await?;
@@ -554,8 +719,8 @@ impl Store {
             sqlx::query_scalar("SELECT last_user_id FROM queue_state WHERE id = 1")
                 .fetch_one(&mut *tx)
                 .await?;
-        let row = sqlx::query("SELECT d.* FROM drafts d JOIN jobs j ON j.id = d.id WHERE d.status = 'queued' AND j.state = 'queued' AND NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = d.id) ORDER BY CASE WHEN ? IS NULL OR d.telegram_user_id > ? THEN 0 ELSE 1 END, d.telegram_user_id, j.created_at, d.source_message_id, j.id LIMIT 1")
-            .bind(last_user).bind(last_user).fetch_optional(&mut *tx).await?;
+        let row = sqlx::query("SELECT d.* FROM drafts d JOIN jobs j ON j.id = d.id WHERE d.status = 'queued' AND j.state = 'queued' AND d.expires_at > ? AND NOT EXISTS (SELECT 1 FROM queue_claims q WHERE q.job_id = d.id) AND NOT EXISTS (SELECT 1 FROM queue_claims q JOIN drafts active ON active.id = q.job_id WHERE active.telegram_user_id = d.telegram_user_id) ORDER BY CASE WHEN ? IS NULL OR d.telegram_user_id > ? THEN 0 ELSE 1 END, d.telegram_user_id, j.created_at, d.source_message_id, j.id LIMIT 1")
+            .bind(now()).bind(last_user).bind(last_user).fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             tx.rollback().await?;
             return Ok(None);
@@ -656,7 +821,7 @@ mod tests {
             .await
             .expect("load draft")
             .expect("draft exists");
-        assert!(store.queue_job(&draft).await.expect("queue draft"));
+        assert!(store.queue_job(&draft, 8).await.expect("queue draft"));
         store
             .get_draft(&draft.id, owner_id)
             .await
@@ -690,6 +855,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_one_job_per_user_is_claimed_at_a_time() {
+        let (_directory, store) = store().await;
+        let first = queued_draft(&store, 11, 1, now() + 3600).await;
+        let _same_user_next = queued_draft(&store, 11, 2, now() + 3600).await;
+        let other_user = queued_draft(&store, 22, 3, now() + 3600).await;
+
+        let claim1 = store.claim_next_job(2).await.expect("claim first").unwrap();
+        assert_eq!(claim1.id, first.id);
+        let claim2 = store
+            .claim_next_job(2)
+            .await
+            .expect("claim other user")
+            .unwrap();
+        assert_eq!(claim2.id, other_user.id);
+        assert!(
+            store
+                .claim_next_job(2)
+                .await
+                .expect("no third claim")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_capacity_is_atomic_and_cancellation_releases_the_claim() {
+        let (_directory, store) = store().await;
+        let first = queued_draft(&store, 11, 1, now() + 3600).await;
+        let (pending, created) = store
+            .create_draft(22, 22, 2, "file-pending", None, "source.mp4", now() + 3600)
+            .await
+            .expect("create pending draft");
+        assert!(created);
+        store
+            .set_ingested(
+                &pending.id,
+                pending.owner_id,
+                "/work/pending.bin",
+                100,
+                "{}",
+            )
+            .await
+            .expect("mark pending ingested");
+        let pending = store
+            .get_draft(&pending.id, pending.owner_id)
+            .await
+            .expect("load pending")
+            .expect("pending exists");
+        assert!(!store.queue_job(&pending, 1).await.expect("full queue"));
+
+        let claim = store.claim_next_job(1).await.expect("claim first").unwrap();
+        assert_eq!(claim.id, first.id);
+        assert!(
+            store
+                .cancel_queued_job(&first.id, first.owner_id)
+                .await
+                .expect("cancel queued job")
+        );
+        assert!(
+            store
+                .queue_job(&pending, 1)
+                .await
+                .expect("queue after cancellation")
+        );
+        assert!(
+            store
+                .claim_next_job(1)
+                .await
+                .expect("claim pending job")
+                .is_some_and(|draft| draft.id == pending.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_is_bounded_idempotent_and_allows_new_submissions() {
+        let (_directory, store) = store().await;
+        let expires = now() + 3600;
+        let first = store
+            .admit_draft(11, 11, 1, "same-file", None, "source.mp4", expires, 1, 1)
+            .await
+            .expect("admit first");
+        let DraftAdmission::Created(first) = first else {
+            panic!("first submission should be admitted");
+        };
+        let duplicate = store
+            .admit_draft(11, 11, 1, "same-file", None, "source.mp4", expires, 1, 1)
+            .await
+            .expect("deduplicate same message");
+        assert!(matches!(duplicate, DraftAdmission::Duplicate(draft) if draft.id == first.id));
+        assert!(matches!(
+            store
+                .admit_draft(11, 11, 2, "same-file", None, "source.mp4", expires, 1, 1)
+                .await
+                .expect("enforce user capacity"),
+            DraftAdmission::AtCapacity
+        ));
+        assert!(matches!(
+            store
+                .admit_draft(22, 22, 3, "other-file", None, "other.mp4", expires, 1, 1)
+                .await
+                .expect("enforce global capacity"),
+            DraftAdmission::AtCapacity
+        ));
+    }
+
+    #[tokio::test]
     async fn expired_drafts_cannot_finish_ingestion_or_enter_the_queue() {
         let (_directory, store) = store().await;
         let (draft, created) = store
@@ -714,7 +984,7 @@ mod tests {
             .expect("move draft past deadline");
         assert!(
             !store
-                .queue_job(&ingested)
+                .queue_job(&ingested, 8)
                 .await
                 .expect("reject stale confirmation")
         );
@@ -828,6 +1098,40 @@ mod tests {
             .expect("reclaim queued job")
             .unwrap();
         assert_eq!(next.id, queued.id);
+    }
+
+    #[tokio::test]
+    async fn worker_panic_during_upload_is_not_retried_automatically() {
+        let (_directory, store) = store().await;
+        let uploading = queued_draft(&store, 11, 1, now() + 3600).await;
+        store
+            .update_state(&uploading.id, uploading.owner_id, "uploading", None)
+            .await
+            .expect("mark upload in progress");
+        assert_eq!(
+            store
+                .recover_worker_panic(&uploading.id, uploading.owner_id)
+                .await
+                .expect("recover worker panic")
+                .as_deref(),
+            Some("uncertain_delivery")
+        );
+        assert_eq!(
+            store
+                .get_draft(&uploading.id, uploading.owner_id)
+                .await
+                .expect("load recovered draft")
+                .expect("draft exists")
+                .status,
+            "interrupted"
+        );
+        assert!(
+            store
+                .claim_next_job(1)
+                .await
+                .expect("no automatic retry")
+                .is_none()
+        );
     }
 
     #[tokio::test]

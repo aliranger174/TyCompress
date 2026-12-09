@@ -3,7 +3,7 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 use tempfile::tempdir;
 use tokio::{process::Command, sync::watch};
 use tycompress::{
-    config::Config,
+    config::{Config, TelegramApiMode},
     domain::{FrameRate, Settings},
     media,
 };
@@ -16,6 +16,9 @@ fn config() -> Config {
         lock_file: PathBuf::from("./lock"),
         ffmpeg_bin: PathBuf::from("ffmpeg"),
         ffprobe_bin: PathBuf::from("ffprobe"),
+        telegram_api_mode: TelegramApiMode::Cloud,
+        telegram_api_url: url::Url::parse("https://api.telegram.org").unwrap(),
+        telegram_local_file_root: None,
         telegram_download_limit_bytes: 20_000_000,
         telegram_upload_limit_bytes: 50_000_000,
         max_input_bytes: 20_000_000,
@@ -24,12 +27,12 @@ fn config() -> Config {
         max_queue: 8,
         ingest_concurrency: 1,
         encode_concurrency: 1,
+        upload_concurrency: 1,
         ffmpeg_threads: 2,
         max_duration: Duration::from_secs(30),
         max_pixels: 2_000_000,
         max_process_time: Duration::from_secs(120),
         draft_retention: Duration::from_secs(3600),
-        result_retention: Duration::from_secs(60),
         health_addr: "127.0.0.1:8080".into(),
     }
 }
