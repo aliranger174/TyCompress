@@ -9,7 +9,10 @@ use teloxide::{
 use tracing::warn;
 
 use crate::{
-    domain::{EncoderPreset, RateMode, Resolution, Settings, parse_byte_limit},
+    domain::{
+        EncoderPreset, FrameRate, RateMode, Resolution, Settings, parse_byte_limit, parse_crf,
+        parse_fixed_frame_rate, parse_trim_range, validate_trim,
+    },
     error::AppError,
     jobs::{self, AppState},
     media::{self, Probe},
@@ -72,7 +75,7 @@ async fn handle_message(bot: Bot, message: Message, state: AppState) -> Result<(
                 .pending_size_draft(owner_id, chat_id, reply.id.0)
                 .await
             {
-                return receive_target_size(&bot, &state, &message, draft, text).await;
+                return receive_prompt_reply(&bot, &state, &message, draft, reply, text).await;
             }
         }
     }
@@ -201,7 +204,7 @@ async fn command(
             bot.send_message(message.chat.id, "Welcome to TyCompress. Send a video or video document and I'll inspect it first. Choose your settings, review the plan, then press Compress; nothing is encoded before you confirm. Try /help for supported inputs and limits.").await?;
         }
         "/help" => {
-            bot.send_message(message.chat.id, format!("Send an MP4, MOV, MKV, WebM, or AVI video up to {}. Quality mode uses H.264 CRF 23 by default; size mode treats the selected limit as a maximum and may retry a bounded number of two-pass encodes. CRF size and ETA are estimates, not guarantees. The bot uses H.264/AAC, MP4, and keeps source frame timing. It omits subtitles and extra metadata. HDR and interlaced video are rejected; video notes and animations aren't supported. This build uses Telegram's cloud Bot API, whose getFile download limit is 20 MB; larger files aren't supported.", jobs::human_bytes(state.config.max_input_bytes))).await?;
+            bot.send_message(message.chat.id, format!("Send an MP4, MOV, MKV, WebM, or AVI video up to {}. Quality mode uses H.264 CRF 23 by default; each draft can choose CRF 0–51, source timing or fixed 24/30/60 fps, and a start/end trim. Size mode treats the selected limit as a maximum and may retry a bounded number of two-pass encodes. CRF size and ETA are estimates, not guarantees. The bot uses H.264/AAC and MP4, omits subtitles and extra metadata, and rejects HDR and interlaced video. Video notes and animations aren't supported. This build uses Telegram's cloud Bot API, whose getFile download limit is 20 MB; larger files aren't supported.", jobs::human_bytes(state.config.max_input_bytes))).await?;
         }
         "/settings" => settings_command(bot, message, state, owner_id, &args).await?,
         "/presets" => presets_command(bot, message, state, owner_id, &args).await?,
@@ -457,6 +460,113 @@ async fn privacy_command(
     Ok(())
 }
 
+async fn receive_prompt_reply(
+    bot: &Bot,
+    state: &AppState,
+    message: &Message,
+    draft: Draft,
+    prompt: &Message,
+    text: &str,
+) -> Result<()> {
+    let prompt_text = prompt.text().unwrap_or_default();
+    if prompt_text.starts_with("CRF prompt:") {
+        let crf = match parse_crf(text) {
+            Ok(crf) => crf,
+            Err(error) => {
+                bot.send_message(
+                    message.chat.id,
+                    format!(
+                        "{error} Reply to the CRF prompt with one whole number, or use /cancel and choose this draft."
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let mut settings = draft.settings.clone();
+        settings.crf = crf;
+        persist_draft_settings(bot, state, &draft, settings).await?;
+        return Ok(());
+    }
+    if prompt_text.starts_with("FPS prompt:") {
+        let frame_rate = match parse_fixed_frame_rate(text) {
+            Ok(frame_rate) => frame_rate,
+            Err(error) => {
+                bot.send_message(
+                    message.chat.id,
+                    format!(
+                        "{error} Reply with 24, 30, or 60, or use /cancel and choose this draft."
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let mut settings = draft.settings.clone();
+        settings.frame_rate = Some(frame_rate);
+        persist_draft_settings(bot, state, &draft, settings).await?;
+        return Ok(());
+    }
+    if prompt_text.starts_with("Trim prompt:") {
+        let (start_ms, end_ms) = match parse_trim_range(text) {
+            Ok(range) => range,
+            Err(error) => {
+                bot.send_message(message.chat.id, format!("{error} Reply to the trim prompt with exactly a start and end timestamp, or use /cancel and choose this draft.")).await?;
+                return Ok(());
+            }
+        };
+        let probe = load_probe(&draft)?;
+        if let Err(error) = validate_trim(start_ms, end_ms, probe.duration_seconds()?) {
+            bot.send_message(message.chat.id, format!("{error} Check the source duration shown in the settings and reply again, or use /cancel and choose this draft.")).await?;
+            return Ok(());
+        }
+        let mut settings = draft.settings.clone();
+        settings.trim_start_ms = Some(start_ms);
+        settings.trim_end_ms = Some(end_ms);
+        persist_draft_settings(bot, state, &draft, settings).await?;
+        return Ok(());
+    }
+    receive_target_size(bot, state, message, draft, text).await
+}
+
+async fn persist_draft_settings(
+    bot: &Bot,
+    state: &AppState,
+    draft: &Draft,
+    settings: Settings,
+) -> Result<()> {
+    settings
+        .validate(
+            state
+                .config
+                .max_output_bytes
+                .min(state.config.telegram_upload_limit_bytes),
+        )
+        .map_err(anyhow::Error::msg)?;
+    let updated = state
+        .store
+        .set_settings(&draft.id, draft.owner_id, &settings)
+        .await?;
+    send_draft_controls(bot, state, &updated).await
+}
+
+async fn send_draft_prompt(bot: &Bot, state: &AppState, draft: &Draft, text: &str) -> Result<()> {
+    let prompt = bot
+        .send_message(ChatId(draft.chat_id), text)
+        .reply_markup(ForceReply::new())
+        .await?;
+    state
+        .store
+        .set_prompt(
+            &draft.id,
+            draft.owner_id,
+            "awaiting_size",
+            Some(prompt.id.0),
+        )
+        .await?;
+    Ok(())
+}
+
 async fn receive_target_size(
     bot: &Bot,
     state: &AppState,
@@ -473,27 +583,15 @@ async fn receive_target_size(
     ) {
         Ok(bytes) => bytes,
         Err(error) => {
-            bot.send_message(message.chat.id, format!("{} Please reply to the size prompt with a value like 20 MB or 20 MiB, or send /cancel.", error)).await?;
+            bot.send_message(message.chat.id, format!("{} Please reply to the size prompt with a value like 20 MB or 20 MiB, or use /cancel and choose this draft.", error)).await?;
             return Ok(());
         }
     };
     let mut settings = draft.settings.clone();
     settings.mode = RateMode::TargetSize;
     settings.target_bytes = Some(bytes);
-    settings
-        .validate(
-            state
-                .config
-                .max_output_bytes
-                .min(state.config.telegram_upload_limit_bytes),
-        )
-        .map_err(anyhow::Error::msg)?;
-    let updated = state
-        .store
-        .set_settings(&draft.id, draft.owner_id, &settings)
-        .await?;
     bot.send_message(message.chat.id, format!("Maximum file size parsed as {} bytes ({}). This is an upper bound, not a promise the video can meet it at these settings.", bytes, jobs::human_bytes(bytes))).await?;
-    send_draft_controls(bot, state, &updated).await?;
+    persist_draft_settings(bot, state, &draft, settings).await?;
     Ok(())
 }
 
@@ -529,6 +627,53 @@ pub async fn send_draft_controls(bot: &Bot, state: &AppState, draft: &Draft) -> 
         .await?,
     ]);
     rows.push(vec![
+        button(
+            state,
+            draft,
+            if draft.settings.crf == 18 {
+                "CRF 18 ✓"
+            } else {
+                "CRF 18"
+            },
+            "crf_18",
+        )
+        .await?,
+        button(
+            state,
+            draft,
+            if draft.settings.crf == 23 {
+                "CRF 23 ✓"
+            } else {
+                "CRF 23"
+            },
+            "crf_23",
+        )
+        .await?,
+        button(
+            state,
+            draft,
+            if draft.settings.crf == 28 {
+                "CRF 28 ✓"
+            } else {
+                "CRF 28"
+            },
+            "crf_28",
+        )
+        .await?,
+        button(state, draft, "Custom CRF…", "crf_prompt").await?,
+    ]);
+    rows.push(vec![
+        button(state, draft, "Source FPS", "fps_source").await?,
+        button(state, draft, "24 fps", "fps_24").await?,
+        button(state, draft, "30 fps", "fps_30").await?,
+        button(state, draft, "60 fps", "fps_60").await?,
+        button(state, draft, "Custom FPS…", "fps_prompt").await?,
+    ]);
+    rows.push(vec![
+        button(state, draft, "Set trim…", "trim_prompt").await?,
+        button(state, draft, "Clear trim", "trim_clear").await?,
+    ]);
+    rows.push(vec![
         button(state, draft, "Source", "resolution_source").await?,
         button(state, draft, "1080p", "resolution_1080").await?,
         button(state, draft, "720p", "resolution_720").await?,
@@ -551,13 +696,17 @@ pub async fn send_draft_controls(bot: &Bot, state: &AppState, draft: &Draft) -> 
         button(state, draft, "Cancel draft", "cancel").await?,
     ]);
     let (planned_w, planned_h) = media::planned_dimensions(&probe, &draft.settings)?;
-    let total_duration = probe.duration_seconds()?;
-    let effective_duration = match (draft.settings.trim_start_ms, draft.settings.trim_end_ms) {
+    let effective_duration = media::selected_duration(&probe, &draft.settings)?;
+    let trim_range = match (draft.settings.trim_start_ms, draft.settings.trim_end_ms) {
         (Some(start), Some(end)) => {
-            ((end.saturating_sub(start)) as f64 / 1000.0).min(total_duration)
+            format!("{:.3}–{:.3} s", start as f64 / 1000.0, end as f64 / 1000.0)
         }
-        _ => total_duration,
+        _ => "full source".to_owned(),
     };
+    let frame_rate = draft.settings.frame_rate.map_or_else(
+        || "source frame timing".to_owned(),
+        |rate| format!("fixed {} fps", rate.as_u32()),
+    );
     let audio = if probe.audio().is_none() {
         "none (silent source)".to_owned()
     } else {
@@ -578,7 +727,7 @@ pub async fn send_draft_controls(bot: &Bot, state: &AppState, draft: &Draft) -> 
         })
         .unwrap_or_else(|| "variable (CRF mode; no size guarantee)".into());
     let text = format!(
-        "{}\nSource: {} ({}).\nPlanned output: MP4 H.264, {planned_w}×{planned_h}, source frame timing, {}.\nRate control: {}.\nAudio: {audio}.\nTrim: {} ({effective_duration:.2} s).\nDelivery: {}.\nEffective output cap: {}.\nReview these settings; press Compress to start.",
+        "{}\nSource: {} ({}).\nPlanned output: MP4 H.264, {planned_w}×{planned_h}, {frame_rate}, {}.\nRate control: {}.\nAudio: {audio}.\nTrim: {trim_range} ({effective_duration:.2} s).\nDelivery: {}.\nEffective output cap: {}.\nReview these settings; press Compress to start.",
         sanitize_display_name(&draft.display_name),
         probe.summary()?,
         jobs::human_bytes(draft.input_bytes.unwrap_or_default()),
@@ -587,11 +736,6 @@ pub async fn send_draft_controls(bot: &Bot, state: &AppState, draft: &Draft) -> 
             format!("two-pass target-size, at most {limit} (estimate with container reserve)")
         } else {
             format!("quality CRF {} (size varies)", draft.settings.crf)
-        },
-        if draft.settings.trim_start_ms.is_some() {
-            "selected segment"
-        } else {
-            "full source"
         },
         if draft.settings.delivery_as_document {
             "document"
@@ -698,11 +842,17 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
             }
         }
         "target_prompt" => {
-            let prompt = bot.send_message(message.chat.id, "Reply to this message with a maximum size such as 20 MB, 20 MiB, or 500 KB. MB is decimal (1,000,000 bytes); MiB is binary (1,048,576 bytes). Send /cancel to stop this draft.").reply_markup(ForceReply::new()).await?;
-            state
-                .store
-                .set_prompt(&draft.id, owner, "awaiting_size", Some(prompt.id.0))
-                .await?;
+            send_draft_prompt(&bot, &state, &draft, "Reply to this message with a maximum size such as 20 MB, 20 MiB, or 500 KB. MB is decimal (1,000,000 bytes); MiB is binary (1,048,576 bytes). Use /cancel and choose this draft to stop it.").await?;
+        }
+        "crf_prompt" => {
+            send_draft_prompt(&bot, &state, &draft, "CRF prompt: Reply with one whole number from 0 to 51 (lower values generally preserve more detail). Custom CRF affects quality mode; maximum-size mode uses bitrate instead. Use /cancel and choose this draft to stop it.").await?;
+        }
+        "fps_prompt" => {
+            send_draft_prompt(&bot, &state, &draft, "FPS prompt: Reply with exactly 24, 30, or 60. Use Source FPS to keep the input cadence, or use /cancel and choose this draft to stop it.").await?;
+        }
+        "trim_prompt" => {
+            let duration = load_probe(&draft)?.duration_seconds()?;
+            send_draft_prompt(&bot, &state, &draft, &format!("Trim prompt: Reply with exactly two timestamps—start then end—separated by a space. Example: 00:00:03 00:00:12.5. Source duration is {duration:.2} seconds. Use /cancel and choose this draft to stop it; use Clear trim for the full video.")).await?;
         }
         "confirm" => {
             let latest = state
@@ -759,11 +909,30 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
             let mut settings = draft.settings.clone();
             settings.mode = RateMode::Quality;
             settings.target_bytes = None;
-            let updated = state
-                .store
-                .set_settings(&draft.id, owner, &settings)
-                .await?;
-            send_draft_controls(&bot, &state, &updated).await?;
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
+        }
+        value if value.starts_with("crf_") => {
+            let crf = parse_crf(&value[4..]).map_err(anyhow::Error::msg)?;
+            let mut settings = draft.settings.clone();
+            settings.crf = crf;
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
+        }
+        value if value.starts_with("fps_") => {
+            let mut settings = draft.settings.clone();
+            settings.frame_rate = match &value[4..] {
+                "source" => None,
+                "24" => Some(FrameRate::Fps24),
+                "30" => Some(FrameRate::Fps30),
+                "60" => Some(FrameRate::Fps60),
+                _ => bail!("unsupported frame-rate action"),
+            };
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
+        }
+        "trim_clear" => {
+            let mut settings = draft.settings.clone();
+            settings.trim_start_ms = None;
+            settings.trim_end_ms = None;
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
         }
         value
             if matches!(value, "preset_fast" | "preset_balanced" | "preset_smaller")
@@ -778,20 +947,11 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                 }
                 _ => None,
             };
-            if let Some(settings) = settings {
-                settings
-                    .validate(
-                        state
-                            .config
-                            .max_output_bytes
-                            .min(state.config.telegram_upload_limit_bytes),
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                let updated = state
-                    .store
-                    .set_settings(&draft.id, owner, &settings)
-                    .await?;
-                send_draft_controls(&bot, &state, &updated).await?;
+            if let Some(mut settings) = settings {
+                settings.trim_start_ms = draft.settings.trim_start_ms;
+                settings.trim_end_ms = draft.settings.trim_end_ms;
+                settings.frame_rate = draft.settings.frame_rate;
+                persist_draft_settings(&bot, &state, &draft, settings).await?;
             } else {
                 bot.send_message(
                     message.chat.id,
@@ -803,11 +963,7 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
         "delivery_video" | "delivery_document" => {
             let mut settings = draft.settings.clone();
             settings.delivery_as_document = action.action == "delivery_document";
-            let updated = state
-                .store
-                .set_settings(&draft.id, owner, &settings)
-                .await?;
-            send_draft_controls(&bot, &state, &updated).await?;
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
         }
         value if value.starts_with("resolution_") => {
             let mut settings = draft.settings.clone();
@@ -819,11 +975,7 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                 "360" => Resolution::P360,
                 _ => bail!("unsupported resolution action"),
             };
-            let updated = state
-                .store
-                .set_settings(&draft.id, owner, &settings)
-                .await?;
-            send_draft_controls(&bot, &state, &updated).await?;
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
         }
         value if value.starts_with("audio_") => {
             let mut settings = draft.settings.clone();
@@ -834,11 +986,7 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                 "128" => Some(128),
                 _ => bail!("unsupported audio action"),
             };
-            let updated = state
-                .store
-                .set_settings(&draft.id, owner, &settings)
-                .await?;
-            send_draft_controls(&bot, &state, &updated).await?;
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
         }
         value if value.starts_with("speed_") => {
             let mut settings = draft.settings.clone();
@@ -849,11 +997,7 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: AppState) -> Res
                 "slow" => EncoderPreset::Slow,
                 _ => bail!("unsupported encoder preset"),
             };
-            let updated = state
-                .store
-                .set_settings(&draft.id, owner, &settings)
-                .await?;
-            send_draft_controls(&bot, &state, &updated).await?;
+            persist_draft_settings(&bot, &state, &draft, settings).await?;
         }
         _ => {
             bot.send_message(message.chat.id, "That action isn't available. Use /help.")

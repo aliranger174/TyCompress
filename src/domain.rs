@@ -5,6 +5,10 @@ use thiserror::Error;
 pub enum SettingsError {
     #[error("enter a size such as 20 MB or 20 MiB")]
     InvalidSize,
+    #[error("CRF must be a whole number from 0 to 51")]
+    InvalidCrf,
+    #[error("fixed frame rate must be 24, 30, or 60 fps")]
+    InvalidFrameRate,
     #[error("the size is too small to encode usefully")]
     SizeTooSmall,
     #[error("the size is larger than the configured output limit")]
@@ -57,6 +61,33 @@ pub enum EncoderPreset {
     Slow,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameRate {
+    Fps24,
+    Fps30,
+    Fps60,
+}
+
+impl FrameRate {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Fps24 => 24,
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+        }
+    }
+}
+
+pub fn parse_fixed_frame_rate(input: &str) -> Result<FrameRate, SettingsError> {
+    match input.trim() {
+        "24" => Ok(FrameRate::Fps24),
+        "30" => Ok(FrameRate::Fps30),
+        "60" => Ok(FrameRate::Fps60),
+        _ => Err(SettingsError::InvalidFrameRate),
+    }
+}
+
 impl EncoderPreset {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -72,6 +103,8 @@ impl EncoderPreset {
 pub struct Settings {
     pub mode: RateMode,
     pub crf: u8,
+    #[serde(default)]
+    pub frame_rate: Option<FrameRate>,
     pub target_bytes: Option<u64>,
     pub resolution: Resolution,
     pub audio_bitrate_kbps: Option<u16>,
@@ -86,6 +119,7 @@ impl Default for Settings {
         Self {
             mode: RateMode::Quality,
             crf: 23,
+            frame_rate: None,
             target_bytes: None,
             resolution: Resolution::P1080,
             audio_bitrate_kbps: Some(128),
@@ -124,8 +158,13 @@ impl Settings {
     }
 
     pub fn validate(&self, max_output_bytes: u64) -> Result<(), SettingsError> {
-        if !(0..=51).contains(&self.crf) {
-            return Err(SettingsError::InvalidSize);
+        if self.crf > 51 {
+            return Err(SettingsError::InvalidCrf);
+        }
+        match (self.trim_start_ms, self.trim_end_ms) {
+            (Some(start), Some(end)) if start < end => {}
+            (None, None) => {}
+            _ => return Err(SettingsError::InvalidTrim),
         }
         if let Some(audio) = self.audio_bitrate_kbps
             && ![64, 96, 128, 192].contains(&audio)
@@ -158,6 +197,18 @@ impl Settings {
             _ => "Balanced quality",
         }
     }
+}
+
+pub fn parse_crf(input: &str) -> Result<u8, SettingsError> {
+    let value = input.trim();
+    if value.is_empty() || value.len() > 2 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(SettingsError::InvalidCrf);
+    }
+    let crf = value.parse::<u8>().map_err(|_| SettingsError::InvalidCrf)?;
+    if crf > 51 {
+        return Err(SettingsError::InvalidCrf);
+    }
+    Ok(crf)
 }
 
 pub fn parse_byte_limit(input: &str, max_bytes: u64) -> Result<u64, SettingsError> {
@@ -252,6 +303,19 @@ pub fn parse_timestamp(input: &str) -> Result<u64, SettingsError> {
     Ok((seconds * 1000.0).round() as u64)
 }
 
+pub fn parse_trim_range(input: &str) -> Result<(u64, u64), SettingsError> {
+    if input.len() > 64 {
+        return Err(SettingsError::InvalidTimestamp);
+    }
+    let mut parts = input.split_whitespace();
+    let start = parse_timestamp(parts.next().ok_or(SettingsError::InvalidTimestamp)?)?;
+    let end = parse_timestamp(parts.next().ok_or(SettingsError::InvalidTimestamp)?)?;
+    if parts.next().is_some() || start >= end {
+        return Err(SettingsError::InvalidTrim);
+    }
+    Ok((start, end))
+}
+
 pub fn validate_trim(
     start_ms: u64,
     end_ms: u64,
@@ -261,10 +325,10 @@ pub fn validate_trim(
         return Err(SettingsError::InvalidTrim);
     }
     let duration_ms = duration_seconds * 1000.0;
-    if end_ms as f64 > duration_ms + 1_000.0 {
+    if end_ms as f64 > duration_ms {
         return Err(SettingsError::InvalidTrim);
     }
-    let end = (end_ms as f64 / 1000.0).min(duration_seconds);
+    let end = end_ms as f64 / 1000.0;
     let start = start_ms as f64 / 1000.0;
     if start >= end {
         return Err(SettingsError::InvalidTrim);
@@ -359,8 +423,71 @@ mod tests {
         assert_eq!(parse_timestamp("1:59.5"), Ok(119_500));
         assert!(parse_timestamp("1:75").is_err());
         assert!(parse_timestamp("00:60:00").is_err());
-        assert_eq!(validate_trim(1_000, 9_500, 9.0), Ok(8.0));
+        assert_eq!(validate_trim(1_000, 9_000, 9.0), Ok(8.0));
+        assert!(validate_trim(1_000, 9_001, 9.0).is_err());
         assert!(validate_trim(9_001, 9_500, 9.0).is_err());
+    }
+
+    #[test]
+    fn custom_crf_and_trim_replies_are_strictly_bounded() {
+        assert_eq!(parse_crf("0"), Ok(0));
+        assert_eq!(parse_crf(" 51 "), Ok(51));
+        for input in ["", "-1", "+23", "23.0", "1e1", "52", "999"] {
+            assert_eq!(parse_crf(input), Err(SettingsError::InvalidCrf), "{input}");
+        }
+        assert_eq!(parse_trim_range("00:00:02.5 10"), Ok((2_500, 10_000)));
+        assert_eq!(parse_trim_range("1 1"), Err(SettingsError::InvalidTrim));
+        assert_eq!(parse_trim_range("3 2"), Err(SettingsError::InvalidTrim));
+        assert!(parse_trim_range("1").is_err());
+        assert!(parse_trim_range("1 2 extra").is_err());
+        assert!(parse_trim_range(&"1 ".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn settings_validate_per_video_invariants_and_read_legacy_json() {
+        let settings = Settings {
+            crf: 52,
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.validate(50_000_000),
+            Err(SettingsError::InvalidCrf)
+        );
+        let settings = Settings {
+            trim_start_ms: Some(2_000),
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.validate(50_000_000),
+            Err(SettingsError::InvalidTrim)
+        );
+        let settings = Settings {
+            trim_start_ms: Some(2_000),
+            trim_end_ms: Some(1_000),
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.validate(50_000_000),
+            Err(SettingsError::InvalidTrim)
+        );
+
+        assert_eq!(FrameRate::Fps24.as_u32(), 24);
+        assert_eq!(FrameRate::Fps30.as_u32(), 30);
+        assert_eq!(FrameRate::Fps60.as_u32(), 60);
+        assert_eq!(parse_fixed_frame_rate("24"), Ok(FrameRate::Fps24));
+        assert_eq!(parse_fixed_frame_rate("30"), Ok(FrameRate::Fps30));
+        assert_eq!(parse_fixed_frame_rate("60"), Ok(FrameRate::Fps60));
+        for input in ["", "source", "23", "120", "30.0", "1e1"] {
+            assert_eq!(
+                parse_fixed_frame_rate(input),
+                Err(SettingsError::InvalidFrameRate),
+                "{input}"
+            );
+        }
+        let legacy = r#"{"mode":"quality","crf":23,"target_bytes":null,"resolution":"p1080","audio_bitrate_kbps":128,"speed":"medium","trim_start_ms":null,"trim_end_ms":null,"delivery_as_document":false}"#;
+        let legacy: Settings =
+            serde_json::from_str(legacy).expect("legacy settings remain readable");
+        assert_eq!(legacy.frame_rate, None);
     }
 
     #[test]

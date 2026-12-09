@@ -2,7 +2,11 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use tempfile::tempdir;
 use tokio::{process::Command, sync::watch};
-use tycompress::{config::Config, domain::Settings, media};
+use tycompress::{
+    config::Config,
+    domain::{FrameRate, Settings},
+    media,
+};
 
 fn config() -> Config {
     Config {
@@ -30,11 +34,7 @@ fn config() -> Config {
     }
 }
 
-#[tokio::test]
-async fn real_target_size_output_fits_and_contains_h264_and_aac() {
-    let dir = tempdir().expect("temporary directory");
-    let source = dir.path().join("source.mp4");
-    let output = dir.path().join("output.mp4");
+async fn create_fixture(source: &std::path::Path) {
     let fixture = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -61,7 +61,7 @@ async fn real_target_size_output_fits_and_contains_h264_and_aac() {
             "-shortest",
             "-y",
         ])
-        .arg(&source)
+        .arg(source)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -73,12 +73,23 @@ async fn real_target_size_output_fits_and_contains_h264_and_aac() {
         "fixture generation failed: {}",
         String::from_utf8_lossy(&fixture.stderr)
     );
+}
+
+#[tokio::test]
+async fn real_target_size_output_fits_and_contains_h264_and_aac() {
+    let dir = tempdir().expect("temporary directory");
+    let source = dir.path().join("source.mp4");
+    let output = dir.path().join("output.mp4");
+    create_fixture(&source).await;
 
     let config = config();
     let probe = media::probe_file(&config, &source)
         .await
         .expect("probe fixture");
-    let settings = Settings::target(2_000_000);
+    let mut settings = Settings::target(2_000_000);
+    settings.frame_rate = Some(FrameRate::Fps24);
+    settings.trim_start_ms = Some(1_000);
+    settings.trim_end_ms = Some(7_000);
     let (_tx, mut cancel) = watch::channel(false);
     media::encode(&config, &source, &output, &probe, &settings, &mut cancel)
         .await
@@ -104,4 +115,53 @@ async fn real_target_size_output_fits_and_contains_h264_and_aac() {
             .and_then(|stream| stream.codec_name.as_deref()),
         Some("aac")
     );
+    assert_eq!(
+        output_probe
+            .video()
+            .expect("video stream")
+            .avg_frame_rate
+            .as_deref(),
+        Some("24/1")
+    );
+    assert!((output_probe.duration_seconds().expect("output duration") - 6.0).abs() < 0.1);
+}
+
+#[tokio::test]
+async fn real_quality_output_applies_custom_crf_fixed_rate_and_trim() {
+    let dir = tempdir().expect("temporary directory");
+    let source = dir.path().join("source.mp4");
+    let output = dir.path().join("quality-output.mp4");
+    create_fixture(&source).await;
+
+    let config = config();
+    let probe = media::probe_file(&config, &source)
+        .await
+        .expect("probe fixture");
+    let settings = Settings {
+        crf: 18,
+        frame_rate: Some(FrameRate::Fps30),
+        trim_start_ms: Some(1_000),
+        trim_end_ms: Some(5_000),
+        ..Settings::default()
+    };
+    let (_tx, mut cancel) = watch::channel(false);
+    media::encode(&config, &source, &output, &probe, &settings, &mut cancel)
+        .await
+        .expect("quality encode");
+    media::verify_output(&config, &output, &probe, &settings)
+        .await
+        .expect("verified quality output");
+
+    let output_probe = media::probe_file(&config, &output)
+        .await
+        .expect("probe quality output");
+    assert_eq!(
+        output_probe
+            .video()
+            .expect("video stream")
+            .avg_frame_rate
+            .as_deref(),
+        Some("30/1")
+    );
+    assert!((output_probe.duration_seconds().expect("output duration") - 4.0).abs() < 0.1);
 }

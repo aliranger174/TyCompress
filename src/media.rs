@@ -371,7 +371,7 @@ pub async fn encode(
     bail!("target-size output did not fit after bounded retries (last bytes: {last_size})")
 }
 
-fn selected_duration(probe: &Probe, settings: &Settings) -> Result<f64> {
+pub fn selected_duration(probe: &Probe, settings: &Settings) -> Result<f64> {
     let total = probe.duration_seconds()?;
     match (settings.trim_start_ms, settings.trim_end_ms) {
         (Some(start), Some(end)) => {
@@ -560,8 +560,23 @@ fn base_args(
     if settings.trim_start_ms.is_some() || settings.trim_end_ms.is_some() {
         args.extend(["-t".into(), format!("{duration:.3}")]);
     }
-    args.extend(["-vf".into(), format!("scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"), "-pix_fmt".into(), "yuv420p".into()]);
+    args.extend([
+        "-vf".into(),
+        video_filter(settings, width, height),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+    ]);
     args
+}
+
+fn video_filter(settings: &Settings, width: u32, height: u32) -> String {
+    let mut filter = format!(
+        "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+    );
+    if let Some(frame_rate) = settings.frame_rate {
+        filter.push_str(&format!(",fps={}", frame_rate.as_u32()));
+    }
+    filter
 }
 
 fn append_audio_args(args: &mut Vec<String>, audio_index: Option<i32>, settings: &Settings) {
@@ -679,6 +694,17 @@ fn parse_ffmpeg_time(value: &str) -> Option<f64> {
     result.is_finite().then_some(result)
 }
 
+fn parse_frame_rate(value: &str) -> Option<f64> {
+    let (numerator, denominator) = value.split_once('/')?;
+    let numerator = numerator.parse::<f64>().ok()?;
+    let denominator = denominator.parse::<f64>().ok()?;
+    if !numerator.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
+        return None;
+    }
+    let rate = numerator / denominator;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
 pub async fn verify_output(
     config: &Config,
     path: &Path,
@@ -720,6 +746,16 @@ pub async fn verify_output(
     if output_video.width != Some(expected_width) || output_video.height != Some(expected_height) {
         bail!(AppError::OutputInvalid);
     }
+    if let Some(expected_fps) = settings.frame_rate {
+        let actual_fps = output_video
+            .avg_frame_rate
+            .as_deref()
+            .and_then(parse_frame_rate)
+            .ok_or(AppError::OutputInvalid)?;
+        if (actual_fps - f64::from(expected_fps.as_u32())).abs() > 0.05 {
+            bail!(AppError::OutputInvalid);
+        }
+    }
     if probe.audio().is_some()
         && settings.audio_bitrate_kbps.is_some()
         && output_probe.audio().is_none()
@@ -743,6 +779,26 @@ mod tests {
         assert_eq!(parse_ffmpeg_time("00:00:01.500"), Some(1.5));
         assert_eq!(parse_ffmpeg_time("N/A"), None);
         assert_eq!(parse_ffmpeg_time("00:00:01:extra"), None);
+    }
+
+    #[test]
+    fn parses_rational_frame_rates_and_builds_optional_fps_filter() {
+        assert_eq!(parse_frame_rate("30000/1001"), Some(29.97002997002997));
+        assert_eq!(parse_frame_rate("0/0"), None);
+        assert_eq!(parse_frame_rate("24"), None);
+        let settings = Settings::default();
+        assert_eq!(
+            video_filter(&settings, 640, 360),
+            "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+        );
+        let settings = Settings {
+            frame_rate: Some(crate::domain::FrameRate::Fps30),
+            ..Settings::default()
+        };
+        assert_eq!(
+            video_filter(&settings, 640, 360),
+            "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,fps=30"
+        );
     }
 
     #[test]
